@@ -356,7 +356,10 @@ still counts as identical on both sides; pass `--benchmark-ref` to compile one
 revision's benchmark against both runtimes when the benchmark changed.
 `metadata.json` records each side's layout and any renames.
 `PERF_GATE_ARGS=--build-only` builds both sides, writes the metadata and build
-logs, and stops before measuring.
+logs, and stops before measuring. `--base-dflag` and `--candidate-dflag`
+(repeatable) add a compiler flag to one side's build; with the same ref on
+both sides they compare two builds of one source, such as
+`--candidate-dflag=--align-all-functions=6`.
 
 The method:
 

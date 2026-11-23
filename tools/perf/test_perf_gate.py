@@ -615,6 +615,21 @@ class EnvironmentTests(GateCase):
         args = self.load(r, 'metadata.json')['arguments']
         self.assertEqual(args['candidate_env'], ['MIMALLOC_PAGE_FULL_RETAIN=-1', 'X=a=b'])
 
+    def test_side_flags_reach_only_that_side_build(self):
+        r = self.gate(['--base', 'BASE', '--candidate', 'BASE', '--modes', 'actor', '--consumers', '0',
+                       '--candidate-dflag=--align-all-functions=6'])
+        self.assert_exit_recorded(r, 0)
+        builds = self.load(r, 'metadata.json')['builds']
+        self.assertIn('--align-all-functions=6', builds['candidate']['command'])
+        self.assertNotIn('--align-all-functions=6', builds['base']['command'])
+        self.assertEqual(builds['base']['revision'], builds['candidate']['revision'])
+
+    def test_side_flags_rejected_with_control_or_when_not_an_option(self):
+        self.assertEqual(self.usage_error(['--base', 'BASE', '--control', '--modes', 'actor',
+                                           '--candidate-dflag=--align-all-functions=6']), 2)
+        for bad in ('align', '-of=/tmp/x', '-I/elsewhere', '-L-lfoo'):
+            self.assertEqual(self.usage_error(FAST + ['--base-dflag=' + bad]), 2)
+
     def test_default_environment_is_empty_on_both_sides(self):
         r = self.gate(FAST)
         self.assertTrue(all(run['env'] == {} for run in r.runs))

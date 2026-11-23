@@ -14,6 +14,8 @@ No checkout edits. Scratch worktrees removed after builds. Output must be new.
 Example: ./perf_gate.py --repo /path/antfarm --base BASE --candidate TIP \
  --archive /path/libmimalloc.a --output /tmp/gate-001 --modes actor,wave,private
 Use --benchmark-ref to compile identical benchmark source against both runtimes.
+--base-dflag/--candidate-dflag add compiler flags to one side's build, so one
+ref against itself compares two builds (e.g. function alignment on and off).
 Unsupported API combinations fail explicitly; never substitute another benchmark.
 Each revision builds with its own repository layout (flat before 1.8.2, the
 antfarm package after); benchmark imports are mapped between layouts.
@@ -149,6 +151,8 @@ def main():
     p.add_argument('--allow-benchmark-change',action='store_true',help='Explicitly allow different checkpoint benchmark sources; fixed source is safer')
     p.add_argument('--base-env',action='append',default=[],metavar='KEY=VALUE',help='Extra environment for base runs only (repeatable), e.g. MIMALLOC_* options; recorded per run')
     p.add_argument('--candidate-env',action='append',default=[],metavar='KEY=VALUE',help='Extra environment for candidate runs only (repeatable); with --control this screens a runtime setting on byte-identical binaries')
+    p.add_argument('--base-dflag',action='append',default=[],metavar='FLAG',help='Extra compiler flag for the base build only (repeatable), e.g. --base-dflag=--align-all-functions=6; recorded in the build command')
+    p.add_argument('--candidate-dflag',action='append',default=[],metavar='FLAG',help='Extra compiler flag for the candidate build only (repeatable); with one ref on both sides this compares two builds of the same source')
     p.add_argument('--optimization',choices=['O2','O3'],default='O2')
     p.add_argument('--threshold',type=float,default=-.03,help='Classification threshold on the paired-median interval (informational)')
     p.add_argument('--build-only',action='store_true',help='Build base and candidate, record metadata and stop: no CPU checks, no measurements')
@@ -159,6 +163,9 @@ def main():
     if a.repeats is None:a.repeats=20 if a.boundary else 5
     if a.max_attempts is None:a.max_attempts=max(10,2*a.repeats)
     if a.boundary and a.repeats<20:p.error('boundary mode requires >=20 repeats')
+    if a.control and (a.base_dflag or a.candidate_dflag):p.error('control compares byte-identical builds; drop --base-dflag/--candidate-dflag')
+    if any(not f.startswith('-') or f.startswith(('-of','-od','-I','-L')) for f in a.base_dflag+a.candidate_dflag):
+        p.error('a side flag must be a compiler option and cannot redirect output, imports or linking')
     if a.control:
         if a.candidate is not None and command(['git','rev-parse',a.base+'^{commit}'],cwd=a.repo)!=command(['git','rev-parse',a.candidate+'^{commit}'],cwd=a.repo):
             p.error('control requires base == candidate')
@@ -213,7 +220,8 @@ def main():
             if a.benchmark_ref:(scratch/benchmark).write_text(compiled)
             available[label]=set(re.findall(r'args\[1\] == "([a-z-]+)"',compiled))
             binary=a.output/(label+'-churn');binaries[label]=binary
-            cmd=['ldc2','-'+a.optimization,'-release','-d-version=AntfarmMimallocV3','-i','-I.','-Ithreadpool/source',benchmark,*LAYOUTS[layout]['sources'],str(a.archive),'-L-lpthread','-L-lrt','-L-latomic','-of='+str(binary)]
+            extra=a.base_dflag if label=='base' else a.candidate_dflag
+            cmd=['ldc2','-'+a.optimization,'-release',*extra,'-d-version=AntfarmMimallocV3','-i','-I.','-Ithreadpool/source',benchmark,*LAYOUTS[layout]['sources'],str(a.archive),'-L-lpthread','-L-lrt','-L-latomic','-of='+str(binary)]
             with (a.output/(label+'-build.log')).open('w') as log:subprocess.run(cmd,cwd=scratch,stdout=log,stderr=log,check=True)
             # benchmark_sha256 hashes the source in package-layout form, so the
             # same benchmark compares equal across layouts.
