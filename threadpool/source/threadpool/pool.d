@@ -49,7 +49,9 @@ struct PoolOptions
     uint workers = autoWorkers;
     /// Thread QoS of every worker.
     WorkerQos qos        = WorkerQos.high;
-    /// PAUSE iterations of one `spin` round.
+    /// Most PAUSEs between two polls of an idle worker under `spin` or in a
+    /// readiness window. After a poll that found work it pauses 4, then
+    /// twice as long each empty round, up to this (`nextSpinPause`).
     uint spinIters       = 128;
     /// Exact CPUs to consider, group-qualified. Empty = no CPU-list filter.
     /// Build with `parseCpuList("0-7,16-23")` or topology helpers. Duplicates

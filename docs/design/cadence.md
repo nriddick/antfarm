@@ -856,7 +856,7 @@ time.
 
 | policy | behaviour | change |
 |---|---|---|
-| `spin` | never yields; polls every `spinIters` PAUSEs | no longer arms its wake slot each round |
+| `spin` | never yields; polls again 4 PAUSEs after work, doubling to `spinIters` | no longer arms its wake slot each round; the pause grows |
 | `wait` | parks until woken (`WaitOnAddress`, futex) | none |
 | `sleep(d)` | re-poll bound | none; stays on the OS tick |
 | `sleepUntil(t)` | parks to a deadline | removed |

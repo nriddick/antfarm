@@ -142,6 +142,23 @@ unittest
 
 unittest
 {
+    // A growing pause: short after work, doubling to the cap.
+    uint p, cap = 128;
+    uint[] seen;
+    foreach (i; 0 .. 8) { p = nextSpinPause(p, cap, i == 0); seen ~= p; }
+    assert(seen == [4, 8, 16, 32, 64, 128, 128, 128]);
+    assert(nextSpinPause(128, cap, true) == 4, "work starts it again");
+    assert(nextSpinPause(0, cap, false) == 4, "the first round ever is short");
+    assert(nextSpinPause(100, 128, false) == 128 && nextSpinPause(512, 128, false) == 128,
+        "never past the cap, even one the Director lowered");
+    assert(nextSpinPause(0, 1, false) == 1 && nextSpinPause(1, 1, false) == 1 && nextSpinPause(1, 1, true) == 1);
+    assert(nextSpinPause(0, 0, true) == 0 && nextSpinPause(0, 0, false) == 0);
+    assert(nextSpinPause(3, 7, false) == 7 && nextSpinPause(2, 7, false) == 4);
+    assert(nextSpinPause(uint.max / 2 + 1, uint.max, false) == uint.max, "no overflow at the top");
+}
+
+unittest
+{
     // The window is [at - lead, at + hold).
     assert(readinessAt(0, expectNone, 15, 3) == Readiness.none);
     assert(readinessAt(84, 100, 15, 3) == Readiness.park);

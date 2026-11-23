@@ -249,6 +249,7 @@ struct WorkerSelf
     package long parkEnded;        /// ticks at which that park returned
     package long lastStallSample;  /// ticks of the last spin-policy sample; 0 for none
     package uint spinDebt;         /// PAUSEs since that sample
+    package uint spinPause;        /// PAUSEs of its last polling round (`nextSpinPause`)
     package uint timingEpoch;      /// the `WorkerRec.timingEpoch` its record belongs to
     package bool windowSawWork;    /// work was found in the window it is in
     package bool windowCrossed;    /// the window's instant has been accounted for
@@ -390,8 +391,30 @@ private void spinPauses(uint n) @nogc nothrow
     }
 }
 
+/// PAUSEs in the first round after a round that found work.
+enum uint firstSpinPause = 4;
+
+/// The PAUSEs of a polling worker's next round: `firstSpinPause` after work,
+/// then twice the last round, up to `cap` (`spinIters`).
+uint nextSpinPause(uint last, uint cap, bool worked) @nogc nothrow pure @safe
+{
+    if (worked || last == 0) return cap < firstSpinPause ? cap : firstSpinPause;
+    return last >= cap / 2 ? cap : last * 2;
+}
+
+/// Work often comes in chains: what one consumer takes publishes the next
+/// piece a few hundred cycles later. A worker that looked and found nothing
+/// looks again soon, then less often. Polling every `spinIters` PAUSEs made
+/// the others wait a whole round for the next piece: on actor_churn's
+/// `subset` cells that cost 9-19%, and the growing pause tripled subset@1
+/// (design/cadence.md, "Linux on the 5900XT").
+private uint growPause(ref WorkerSelf self, uint cap, bool worked) @nogc nothrow
+{
+    return self.spinPause = nextSpinPause(self.spinPause, cap, worked);
+}
+
 /// An idle worker that polls instead of parking: under the `spin` policy, or
-/// inside a readiness window. Does one round of PAUSEs and returns
+/// inside a readiness window. Does one round of PAUSEs (`nextSpinPause`) and returns
 /// `Poll.again`, and the loop then pumps again; returns `Poll.park` when the
 /// worker should go on to arm its wake slot and park. Called before the slot
 /// is armed, so a polling worker is never armed and waking it is one
@@ -408,8 +431,9 @@ uint pollRound(ref WorkerSelf self, bool worked) @nogc nothrow
         immutable n = atomicLoad!(MemoryOrder.raw)(rec.spinIters);
         if (atomicLoad!(MemoryOrder.acq)(rec.kind) == IdleKind.spin)
         {
-            spinPauses(n);
-            sampleStall(self, rec, n, worked);
+            immutable pauses = growPause(self, n, worked);
+            spinPauses(pauses);
+            sampleStall(self, rec, pauses, worked);
             return Poll.again;
         }
         immutable at = atomicLoad!(MemoryOrder.raw)(rec.expectTicks);
@@ -474,7 +498,7 @@ uint pollRound(ref WorkerSelf self, bool worked) @nogc nothrow
                 count(t.ready);
         }
         self.lastPoll = now;
-        spinPauses(n);
+        spinPauses(growPause(self, n, worked));
         return self.windowSawWork ? Poll.again : Poll.again | Poll.watch;
     }
     else

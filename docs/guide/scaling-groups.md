@@ -193,7 +193,8 @@ record of what was measured when; the cost it names is now compiled out by
 default.
 
 Since 2.2.2 a worker under `spin` no longer arms its wait slot or consumes a
-second time: a round is one consume and `PoolOptions.spinIters` PAUSEs (one
+second time: a round is one consume and a pause that starts at 4 PAUSEs
+after work and doubles each empty round up to `PoolOptions.spinIters` (one
 count for every worker; the per-class pair is gone). Workers are also no
 longer pinned by default. On the i7-12700H Windows host (2026-11-22, same
 command with 4 consumers, interleaved against the 2.2.1 loop) the host path

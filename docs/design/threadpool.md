@@ -338,8 +338,9 @@ mark the selected workers.
 
 For the selected workers, the Director can choose:
 
-- `spin`: retry after a bounded pause loop, never parking and never arming
-  the wake slot;
+- `spin`: retry after a pause loop that starts at 4 PAUSEs after work and
+  doubles each empty round up to `spinIters`, never parking and never
+  arming the wake slot;
 - `wait`: park until signalled;
 - `sleep`: park for a relative duration, a bound on how long a publication
   made without a wake can wait;
