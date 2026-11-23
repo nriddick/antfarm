@@ -192,6 +192,18 @@ functional check on one LLC group.
   with the fix. The worker loops read the clock once per body call while
   in a window that has seen no work. `expect-test`'s units take no time,
   so its figures, here and on the 5900XT, are unaffected.
+- threadpool: a worker polling under `spin` or in a readiness window pauses
+  4 PAUSEs after a poll that found work, then twice as long each empty
+  round, up to `spinIters` (which `spinIters` 1 and 0 leave as before).
+  Polling every `spinIters` PAUSEs lost the second look that 2.2.1's
+  wake-slot arm gave by accident, about 200 cycles after the first, which
+  caught work that comes in chains. On actor_churn's host path (6
+  consumers, perf gate against `ae0b57c`): `subset` at 1% +183%, at 10%
+  +56%, `subset-whole` +18%, `tree-pipelined` −1.6%, `tree-cont` −1.4%,
+  the rest from −1% to +2%.
+- tools/perf: the perf gate takes `--base-dflag` and `--candidate-dflag`,
+  compiler flags for one side's build, so one ref can be compared with
+  itself built two ways.
 
 Native Linux on the 5900XT (2026-11-22, two LLC groups, Linux 7.3.1, LDC
 1.43.0, DMD 2.113.0, `92e1cd5`; the record is in
@@ -203,10 +215,13 @@ groups. At the default 1,500 µs lead every placement had 0 to 14 of about
 19,200 windows a run not ready within 100 µs; a lead under 500 µs loses to
 an idle state's exit (250 to 500 µs late in up to a third of parks), which
 a latency request removes. Fork-join is level between
-`group` and `pin`, 4% behind `17b3174` on core-only CPU sets under both.
-On actor_churn's host path under `spin`, `subset` and `subset-whole` are 9
-to 18% behind `17b3174` under every placement; putting a spinning worker's
-wake-slot arm back recovers them, for a reason not yet found. Open.
+`group` and `pin`, 4% behind `17b3174` on core-only CPU sets under both:
+code layout (same instructions; level once both are built with
+`--align-all-functions=6`). On actor_churn's host path under `spin`,
+`subset` and `subset-whole` were 9 to 18% behind `17b3174` under every
+placement, fixed by the growing pause above. Aligning every function in
+the build is not adopted: the perf gate measured `subset-whole` 6 to 11%
+faster and `private` 3 to 5% slower with it.
 
 Windows x64 (2026-11-23, `ae0b57c` with the `noteBurst` change above): the
 same host and toolchain as below. `python -B scripts/check-windows.py`

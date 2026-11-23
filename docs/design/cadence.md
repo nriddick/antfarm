@@ -1266,8 +1266,13 @@ same benchmark built on `17b3174`, the pinned 2.2.1 behaviour):
 | `0-31` | 60.7 | 60.6 | 60.9 |
 
 `group` and `pin` are level with each other everywhere, so the new default
-placement costs nothing; the 4% on core-only sets is common to both and
-was not traced. `free` is not comparable on a named subset: on Linux it
+placement costs nothing. The 4% on core-only sets is code layout, not the
+change: on `0-7` both builds execute the same 319.33 G user instructions
+with the same branch misses, and the hot fork-join functions have the same
+sizes but moved within their 64-byte lines (`step` from offset 0 to 16).
+Built with `--align-all-functions=6`, the two are level (`0-7`: 115 and
+115 to 116 ms; `0-15`: 67 to 68 and 68 to 69). Shown for that benchmark
+built with `ldc2 -O3 -i`, not for the dub build. `free` is not comparable on a named subset: on Linux it
 takes the whole scope, so participants roam both groups (up to 13% slower
 on `0-7` and `0-15`, faster on `0-7,16-23`, where it reaches 16 cores).
 
@@ -1281,10 +1286,36 @@ worker no longer arming its wake slot: putting the arm, check and disarm
 back under `spin` returns `subset` at 1% to −2% and `subset-whole` to +1%,
 while a second check alone, or a full fence, recovers `subset-whole` only.
 Nothing reads the armed state on that path (`FarmHost.wake` returns at
-once under `spin`), so why the arm helps is open. The spin count moves
-these cells a long way in both versions: at 64, `subset` at 1% and 10% is
-26 to 46% faster than `17b3174` at 128 and `subset-whole` is level, and
-`17b3174` at 64 is faster again.
+once under `spin`). The spin count moves these cells a long way in both
+versions: at 64, `subset` at 1% and 10% is 26 to 46% faster than `17b3174`
+at 128 and `subset-whole` is level, and `17b3174` at 64 is faster again.
+
+What the arm did (2026-11-23, one binary with the loop chosen at run
+time, so layout is the same for every variant): it put a second check
+about 200 cycles after the first, the time its two contended atomic
+exchanges took. Subset work comes in chains, what one consumer takes
+publishing the next piece a few hundred cycles later, and that second
+check caught it: 42,000 to 60,000 finds per worker in 2 s, against 3,000
+for a second check at once. A second check after 4 PAUSEs with no atomics
+matches the arm (219,000 to 227,000 waves a second at 1%, against 209,000
+to 227,000; 175,000 without), after 8 PAUSEs 384,000, after 16 PAUSEs
+510,000. Polls also run in lockstep in both versions: 71% of one worker's
+polls had another worker's within 100 cycles, so six spinners found new
+work hardly sooner than one. A random round length breaks that, but less
+well than the growing pause that 2.2.2 now has: 4 PAUSEs after work,
+doubling to `spinIters`. Through the perf gate on the host path (6
+consumers, `ae0b57c` against the growing pause, five pairs per cell):
+`subset` at 1% +183%, at 10% +56%, at 100% +5%, `subset-whole` and
+`subset-whole-unreserved` +18%, `private` and `private-tracked` +2%,
+`tree` +1.7%, `tree-pipelined` −1.6%, `tree-cont` −1.4%, the other seven
+cells within 1%.
+
+Function alignment for the whole build is no free win here. The gate with
+one ref built twice, the second with `--align-all-functions=6`: at 0 and 6
+consumers `subset-whole` gains 6 to 11%, while `private` loses 5.2% at 0
+consumers and 3.1% at 6, and `private-remote` 3.2% at 0 (twenty pairs
+each); the other six-consumer cells move within 2%, the serial ones from
+−5% to +3%.
 
 Not measured here: fiber timer and managed deadline lateness (a worker
 that only parks, with no polling between, may be the worst case for the

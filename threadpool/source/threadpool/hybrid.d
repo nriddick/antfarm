@@ -405,9 +405,9 @@ uint nextSpinPause(uint last, uint cap, bool worked) @nogc nothrow pure @safe
 /// Work often comes in chains: what one consumer takes publishes the next
 /// piece a few hundred cycles later. A worker that looked and found nothing
 /// looks again soon, then less often. Polling every `spinIters` PAUSEs made
-/// the others wait a whole round for the next piece: on actor_churn's
-/// `subset` cells that cost 9-19%, and the growing pause tripled subset@1
-/// (design/cadence.md, "Linux on the 5900XT").
+/// the others wait a whole round for the next piece: on actor_churn's host
+/// path the growing pause made `subset` at 1% 2.8 times as fast and
+/// `subset-whole` 18% faster (docs/design/cadence.md, "Linux on the 5900XT").
 private uint growPause(ref WorkerSelf self, uint cap, bool worked) @nogc nothrow
 {
     return self.spinPause = nextSpinPause(self.spinPause, cap, worked);
