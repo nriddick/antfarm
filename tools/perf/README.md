@@ -21,22 +21,30 @@ Fiber configurations are built once into separate executable snapshots under
 the output directory and hashed; measurement runs those snapshots directly.
 
 ```sh
-make -C tools/perf                 # throughput, dual, tail, actor_ready, actor_churn, scaling, offccd, c2c
+make -C tools/perf                 # throughput, dual, tail, actor_ready, actor_churn, scaling, offccd, c2c, forkjoin_bench, fiber_mt
 make -C tools/perf actor_churn_mimalloc   # plus the pinned real mimalloc archive
+make perf-fast                     # <30s 7-pillar cross-platform smoke runner (builds missing binaries)
 ```
+
+For quick local iteration across all seven pillars (`payload`, `dual`, `tail`,
+`actors`, `forkjoin`, `ring`, `fibers`), run `make perf-fast` or
+`python3 -B tools/perf/fast_perf.py --build`. Pass `--out PATH` to save a
+baseline JSON and `--compare PATH` to display percentage deltas; `--pillars`
+selects a subset.
 
 The default toolchain is LDC `-O2 -release`; `DC` and `DFLAGS` override it. The
 benchmarks keep their correctness checks (`enforce`) in release builds. Set
 `ANTFARM_HUGE_PAGES=0` for ordinary pages unless a run is deliberately testing
 the huge-page path. `make -C tools/perf clean` removes the built binaries.
 
-On Windows, first build the Release allocator with
-`tests/actors/run-mimalloc-windows.ps1 -Configuration Release` (see
-[the allocator recipe](../../tests/actors/README.md)), then run
-`./tools/perf/build-windows.ps1` from the repository root. This builds the same
-nine harnesses with LDC `-O2 -release` and the static release CRT. The report
-driver resolves `.exe` paths on Windows and terminates a timed-out process tree
-with `taskkill`; it does not synthesize Linux CPU accounting.
+On Windows, run `./tools/perf/build-windows.ps1` (or pass `-Fast` for the fast
+smoke subset) from the repository root. If the pinned Release mimalloc archive
+from `tests/actors/run-mimalloc-windows.ps1 -Configuration Release` (see
+[the allocator recipe](../../tests/actors/README.md)) is present,
+`actor_churn_mimalloc.exe` is built automatically; pass `-RequireMimalloc` to
+fail when it is missing. The report driver resolves `.exe` paths on Windows and
+terminates a timed-out process tree with `taskkill`; it does not synthesize
+Linux CPU accounting.
 The off-LLC sweep also resolves `.exe` paths for both execution and the binary
 hashes in its metadata.
 

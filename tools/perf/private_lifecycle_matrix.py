@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Pinned lifecycle, root-batch and child-cohort measurements on an idle host."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import statistics
 import subprocess
+import sys
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import _perf_common as _common  # noqa: E402
 
 
 def case_key(allocator, consumers, cpus, mode, batch, tier, quota):
@@ -23,10 +27,10 @@ def summarize(rows, cases):
         group = [r['rate'] for r in rows if case_key(
             r['allocator'], r['consumers'], r['cpus'], r['mode'],
             r['batch'], r['tier'], r['quota']) == key]
+        st = _common.sample_stats(group)
         summary.append(dict(allocator=allocator, consumers=consumers, cpus=cpus,
                             mode=mode, batch=batch, tier=tier, quota=quota,
-                            median=statistics.median(group),
-                            minimum=min(group), maximum=max(group)))
+                            median=st['median'], minimum=st['min'], maximum=st['max']))
     return summary
 
 
@@ -63,14 +67,14 @@ def main():
                 for batch in [256, 1024, 4096]:
                     for mode in ['tree', 'tree-wait']:
                         cases.append(('mimalloc', consumers, cpus, mode, batch, tier, quota))
-    metadata = dict(binary=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+    metadata = dict(binary=str(binary), sha256=_common.sha256_file(binary),
                     seconds=a.seconds, repeats=a.repeats, actors=16384, warmups=5,
                     suite=a.suite, cases=cases, expected_mimalloc_version=a.mimalloc_version,
                     compiler=subprocess.check_output(['ldc2', '--version'], text=True),
-                    base=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+                    base=_common.git_rev(),
                     working_tree_diff=subprocess.check_output(['git', 'diff', '--',
                         'antfarm/actors/private_actor.d', 'tools/perf/actor_churn.d'], text=True))
-    (a.output / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    _common.write_json(a.output / 'metadata.json', metadata)
     rows = []
     with (a.output / 'runs.jsonl').open('w') as out:
         for repeat in range(a.repeats):
@@ -81,8 +85,8 @@ def main():
                 run = subprocess.run(cmd, env={**os.environ, 'ANTFARM_HUGE_PAGES': '0'},
                                      text=True, capture_output=True, timeout=90)
                 if run.returncode:
-                    (a.output / 'failure.json').write_text(json.dumps(dict(command=cmd,
-                        returncode=run.returncode, stdout=run.stdout, stderr=run.stderr), indent=2))
+                    _common.write_json(a.output / 'failure.json', dict(command=cmd,
+                        returncode=run.returncode, stdout=run.stdout, stderr=run.stderr))
                     raise RuntimeError(run.stdout + run.stderr)
                 match = re.search(r'Mactor_cycles/s=([0-9.]+)', run.stdout)
                 if not match or 'hugePages=false' not in run.stdout:
@@ -100,7 +104,7 @@ def main():
                 out.flush()
                 print(f'{len(rows):3d} {allocator:8s} {consumers:2d} {mode:7s}/{batch:5d} '
                       f'{tier}/{quota} {row["rate"]:.3f}', flush=True)
-    (a.output / 'summary.json').write_text(json.dumps(summarize(rows, cases), indent=2) + '\n')
+    _common.write_json(a.output / 'summary.json', summarize(rows, cases))
 
 
 if __name__ == '__main__':

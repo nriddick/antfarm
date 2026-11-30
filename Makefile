@@ -9,7 +9,7 @@
 # and atomics; native C ABI tests verify C threads and attachment explicitly.
 # The full correctness gate remains the Linux matrix.
 
-.PHONY: help check check-betterc check-c-abi c-abi check-quick check-windows check-docs check-soak check-mimalloc docs perf-gate
+.PHONY: help check check-betterc check-c-abi c-abi check-quick check-windows check-docs check-python check-soak check-mimalloc docs perf-gate perf-fast
 
 # `help` is the first rule, so name the default goal explicitly.
 .DEFAULT_GOAL := check
@@ -27,6 +27,7 @@ Correctness gate (Linux x86-64; needs DMD, LDC with the TSan runtime, Dub, Pytho
   make c-abi              build static core; C_ABI_ARGS=--runtime adds the host
   make check-docs          tracked Markdown relative links and anchors (no network)
                            plus the API reference symbol/coverage check (needs DMD)
+  make check-python        portable Python unit tests (scripts, examples, tools/perf)
   make -C tests/farm check-parallel
                           ST grain ranges, joins and callback guards
   make -C tests/farm check-farm-ordering
@@ -58,6 +59,7 @@ Longer or optional (not run by make check):
                            other allocator lanes (see tests/actors/Makefile)
 
 Performance report (not part of make check; Linux, LDC, Python 3, mimalloc):
+  make perf-fast           cross-platform (<30s) 7-pillar smoke runner (builds missing binaries)
   make perf-gate BASE=<sha> [CANDIDATE=<sha>]
                            see tools/perf/README.md
 endef
@@ -92,6 +94,11 @@ check-docs:
 	python3 -B scripts/test_check_doc_links.py
 	python3 scripts/check-api-docs.py
 
+check-python:
+	python3 -B -m unittest discover -s scripts -p "test_*.py"
+	python3 -B -m unittest discover -s examples -p "test_*.py"
+	python3 -B -m unittest discover -s tools/perf -p "test_*.py"
+
 check-soak:
 	./scripts/check.sh --soak
 
@@ -100,21 +107,25 @@ check-mimalloc:
 
 # Generated HTML API reference. DMD creates the -Dd output directory
 # itself, so the recipe is a single dmd exec with no shell metacharacters.
-# -op keeps source paths, so the two package.d files get separate pages.
+# -op keeps source paths, so each package.d gets its own page.
 # mimalloc is included with its own version so the optional allocator
 # adapter appears in the reference without a C dependency.
-DOCS_SOURCES := antfarm/package.d antfarm/templates.d antfarm/parallel.d \
-	antfarm/actors/package.d antfarm/actors/actor.d antfarm/actors/wave.d antfarm/actors/private_actor.d \
-	antfarm/actors/mimalloc.d antfarm/secure_allocation.d threadpool/source/threadpool/host.d threadpool/source/threadpool/groups.d \
-	forkjoin/source/forkjoin/package.d forkjoin/source/forkjoin/node.d forkjoin/source/forkjoin/deque.d \
-	forkjoin/source/forkjoin/dispatcher.d forkjoin/source/forkjoin/range.d forkjoin/source/forkjoin/frames.d forkjoin/source/forkjoin/invoke.d
+DOCS_SOURCES := $(sort $(wildcard antfarm/*.d antfarm/actors/*.d \
+	threadpool/source/threadpool/*.d \
+	forkjoin/source/forkjoin/*.d \
+	ant_fibers/source/ant_fibers/*.d \
+	ant_uv/source/ant_uv/*.d))
 DOCS_DIR := .build/docs
 
 docs:
-	dmd -D -Dd$(DOCS_DIR) -op -o- -version=AntfarmMimallocV3 -I. -Ithreadpool/source -Iforkjoin/source $(DOCS_SOURCES)
+	dmd -D -Dd$(DOCS_DIR) -op -o- -version=AntfarmMimallocV3 -I. -Ithreadpool/source -Iforkjoin/source -Iant_fibers/source -Iant_uv/source $(DOCS_SOURCES)
 
 # Standalone timing gate; intentionally outside the correctness matrix.
 PERF_GATE_OUTPUT ?= /tmp/antfarm-perf-gate
 PERF_GATE_ARGS ?=
 perf-gate:
 	python3 tools/perf/perf_gate.py --base $(BASE) $(if $(CANDIDATE),--candidate $(CANDIDATE)) --output $(PERF_GATE_OUTPUT) $(PERF_GATE_ARGS)
+
+FAST_PERF_ARGS ?=
+perf-fast:
+	$(MAKE) -C tools/perf fast FAST_PERF_ARGS="$(FAST_PERF_ARGS)"

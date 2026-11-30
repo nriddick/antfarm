@@ -14,6 +14,7 @@
  +/
 module c2c;
 
+import perf_common : nowNs, spreadOf;
 import placement;
 import threadpool.pin : liveOsMask;
 import threadpool.topology : CpuListException, ProcessorId, TopologySnapshot, discover,
@@ -22,11 +23,10 @@ import threadpool.topology : CpuListException, ProcessorId, TopologySnapshot, di
 import core.atomic;
 import core.thread;
 import core.time;
-import std.algorithm : map, sort, sum;
+import std.algorithm : map;
 import std.array : array, split;
 import std.conv : to;
 import std.json : JSONValue;
-import std.math : sqrt;
 import std.stdio : stderr, stdout, writeln;
 
 struct Opts
@@ -69,42 +69,13 @@ align(128) struct Worker
     uint role;
 }
 
-enum unobserved = ProcessorId(ushort.max, ushort.max);
-
-ProcessorId observed()
-{
-    auto p = g_snap.current();
-    return p is null ? unobserved : ProcessorId.of(*p);
-}
-
-JSONValue observedJson(ProcessorId id)
-{
-    return id == unobserved ? JSONValue(null) : JSONValue(cpuText(id));
-}
-
-void pause() nothrow @nogc
-{
-    version (LDC)
-    {
-        import ldc.gccbuiltins_x86 : __builtin_ia32_pause;
-        __builtin_ia32_pause();
-    }
-    else version (D_InlineAsm_X86_64)
-        asm nothrow @nogc { rep; nop; }
-}
-
-long nowNs()
-{
-    return (MonoTime.currTime - MonoTime.zero).total!"nsecs";
-}
-
 /// Pin, record, join the ready count and wait for the gate. False on abort.
 bool enter(Worker* w)
 {
     auto p = g_snap.byId(w.cpu);
     w.pin = p is null ? PinOutcome.unknownProcessor : pinProcessor(*p);
     if (w.pin == PinOutcome.pinned)
-        w.observedStart = observed();
+        w.observedStart = observedProcessor(*g_snap);
     atomicOp!"+="(g_ready.v, 1);
     ulong go;
     while ((go = atomicLoad!(MemoryOrder.acq)(g_go.v)) == 0)
@@ -114,7 +85,7 @@ bool enter(Worker* w)
 
 void leave(Worker* w)
 {
-    w.observedEnd = observed();
+    w.observedEnd = observedProcessor(*g_snap);
 }
 
 final class Job
@@ -185,19 +156,15 @@ void addPins(ref JSONValue j, Worker[] ws)
 
 JSONValue spread(double[] xs)
 {
-    auto s = xs.dup.sort().array;
+    auto sp = spreadOf(xs);
     JSONValue j;
-    j["n"] = s.length;
-    if (s.length == 0)
+    j["n"] = sp.n;
+    if (sp.n == 0)
         return j;
-    immutable mean = s.sum / s.length;
-    double var = 0;
-    foreach (x; s)
-        var += (x - mean) * (x - mean);
-    j["median"] = s.length % 2 ? s[$ / 2] : (s[$ / 2 - 1] + s[$ / 2]) / 2;
-    j["min"] = s[0];
-    j["max"] = s[$ - 1];
-    j["stddev"] = s.length > 1 ? sqrt(var / (s.length - 1)) : 0.0;
+    j["median"] = sp.median;
+    j["min"] = sp.min;
+    j["max"] = sp.max;
+    j["stddev"] = sp.stddev;
     return j;
 }
 
@@ -570,7 +537,7 @@ int main(string[] args)
     header["kind"] = "topology";
     header["mode"] = o.mode;
     header["topology"] = topologyJson(snap, plan, live);
-    header["cpus_restriction"] = o.cpus.length ? JSONValue(formatCpuListOf(o.cpus)) : JSONValue(null);
+    header["cpus_restriction"] = o.cpus.length ? JSONValue(formatSortedCpuList(o.cpus)) : JSONValue(null);
     emit(header);
 
     if (pairGiven)
@@ -594,11 +561,4 @@ int main(string[] args)
     else
         runPull(o, home, remote, plan.singleLlc);
     return g_anyInvalid ? 2 : 0;
-}
-
-string formatCpuListOf(const(ProcessorId)[] ids)
-{
-    import threadpool.topology : formatCpuList;
-
-    return formatCpuList(ids.dup.sort().array);
 }

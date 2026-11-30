@@ -2,15 +2,6 @@
  + The shipped slot ring (`antfarm.ring.SlotRing`) against singleton Farm
  + tables, with a 32-byte-slot Vyukov ring as a density reference.
  +
- + Ported from the 2026-10-30 slot-ring study (branch `exp/slot-ring`),
- + without the Element Farm prototype. `--impl ring` is the shipped
- + `SlotRing!RingElement`: 64-byte slots holding the 56-byte element
- + `ant_uv` puts on its request ring (tag, generation, pointer, four inline
- + words), so its rows measure the real request layout. `--impl vyukov` is
- + the study's local Vyukov ring with 32-byte slots (two per line) and a
- + three-word element; `--impl farm` writes one uniform-fixed Farm table per
- + element with `--qs` words of small quota (dual.d's 4096 by default).
- +
  +   make -C tools/perf slot_ring
  +   ./slot_ring --impl ring --mode mpsc --threads 4
  +   ./slot_ring --impl farm --mode latency --cores 0,8
@@ -19,41 +10,38 @@
  + each enqueue one then dequeue one), `spmc N` (one producer, N consumers),
  + `mpsc N` (N producers, one consumer: the shape of a loop's request ring),
  + `latency` (one-way enqueue-to-dequeue delay between two pinned cores:
- + p50/p90/p99/max over N samples). Threads pin to `--cores` in order; the
- + default is the 5900XT's sixteen physical cores, CCD0 first.
+ + p50/p90/p99/max over N samples). Threads pin to `--cores` in order (or
+ + discovered eligible processors in placement order) unless `--no-pin` is
+ + passed.
  +
  + `--rings P` splits the `--cap` slot budget over P rings. Each thread gets
- + a preferred ring by contiguous block of its role's threads, so with
- + cores pinned CCD0-first the rings split by CCD; consumers poll their
- + preferred ring first and then the others in order (`foreign` counts
+ + a preferred ring by contiguous block of its role's threads; consumers poll
+ + their preferred ring first and then the others in order (`foreign` counts
  + elements taken elsewhere); producers write to their own preferred ring
- + (`--policy own`), spread elements round-robin over all rings
- + (`--policy rr`), or over the rings their own CCD's threads prefer
- + (`--policy local`, `--ccd-cores` per CCD, 8 here), under which consumers
- + also fall back only within their CCD's rings. In latency mode
- + `--target-ring r` sends every element to ring r while the consumer
- + prefers ring 0.
+ + (`--policy own`), spread elements round-robin over all rings (`--policy rr`),
+ + or over the rings their own CCD's threads prefer (`--policy local`,
+ + `--ccd-cores` per CCD).
  +/
 module slot_ring;
 
 import antfarm;
+import antfarm.allocation : allocateAligned64, freeAligned64;
 import antfarm.ring : RingElement, RingPush, SlotRing;
+import perf_common : medianBy, nowTicks, parseUint, parseUlong, quantilesOf, ticksToNs;
+import placement : orderedEligibleProcessors;
+import threadpool.pin : PinOutcome, pinProcessor;
+import threadpool.topology : ProcessorId, discover, parseCpuList;
 import core.atomic;
 import core.memory : GC;
 import core.thread;
 import core.time;
 import core.stdc.stdio;
-import core.stdc.stdlib : malloc, free, atoi, abort, strtoull, qsort;
-import core.sys.posix.stdlib : posix_memalign;
-import core.sys.linux.sched : cpu_set_t, CPU_SET, sched_setaffinity;
-import ldc.intrinsics : llvm_readcyclecounter;
+import core.stdc.stdlib : malloc, free, abort;
 
 struct Elem { ulong tag; ulong ptr; ulong gen; }
 
 enum Impl : ubyte { vyukov, ring, farm }
 enum Mode : ubyte { same, dual, spmc, mpsc, latency }
-/// Where a producer puts an element: its preferred ring, round-robin over
-/// every ring, or round-robin over the rings its own CCD's threads prefer.
 enum Policy : ubyte { own, rr, local }
 
 // ==== Vyukov bounded MPMC ====
@@ -65,10 +53,6 @@ struct Vyukov(bool padded)
         struct Slot { shared ulong seq; Elem e; }
     static assert(Slot.sizeof == (padded ? 64 : 32));
 
-    // Cursors are padded by distance, 64 bytes of nothing on either side,
-    // so each one's line holds only padding whatever the struct's
-    // alignment (a stack local is 8-aligned). The slot array itself is
-    // line-aligned by posix_memalign.
     ubyte[64] pad0;
     shared ulong enqPos;
     ubyte[64] pad1;
@@ -80,8 +64,8 @@ struct Vyukov(bool padded)
     bool init(size_t cap) nothrow @nogc @system
     {
         if (cap < 2 || (cap & (cap - 1))) return false;
-        void* p;
-        if (posix_memalign(&p, 64, cap * Slot.sizeof) != 0) return false;
+        void* p = allocateAligned64(cap * Slot.sizeof);
+        if (p is null) return false;
         slots = cast(Slot*) p;
         mask = cap - 1;
         foreach (i; 0 .. cap)
@@ -94,7 +78,7 @@ struct Vyukov(bool padded)
         return true;
     }
 
-    void destroy() nothrow @nogc @system { free(slots); slots = null; }
+    void destroy() nothrow @nogc @system { freeAligned64(slots); slots = null; }
 
     bool tryEnqueue(ref const Elem e) nothrow @nogc @system
     {
@@ -145,7 +129,6 @@ struct Vyukov(bool padded)
     }
 }
 
-// A set of rings, each line-aligned, sharing one slot budget.
 struct Rings(bool padded)
 {
     Vyukov!padded* r;
@@ -153,8 +136,8 @@ struct Rings(bool padded)
 
     bool init(uint count, size_t capPer) nothrow @nogc @system
     {
-        void* p;
-        if (posix_memalign(&p, 64, count * Vyukov!padded.sizeof) != 0) return false;
+        void* p = allocateAligned64(count * Vyukov!padded.sizeof);
+        if (p is null) return false;
         r = cast(Vyukov!padded*) p;
         n = count;
         (cast(ubyte*) p)[0 .. count * Vyukov!padded.sizeof] = 0;
@@ -166,12 +149,10 @@ struct Rings(bool padded)
     void destroy() nothrow @nogc @system
     {
         foreach (i; 0 .. n) r[i].destroy();
-        free(r); r = null; n = 0;
+        freeAligned64(r); r = null; n = 0;
     }
 }
 
-// The shipped ring, one per `--rings` member, with the default RingElement:
-// the request layout ant_uv puts on its ring.
 struct ShippedRings
 {
     SlotRing!RingElement*[MAXR] r;
@@ -218,12 +199,9 @@ __gshared shared(long) g_consumed;
 __gshared shared(int) g_stop;
 __gshared shared(int) g_ready;
 __gshared shared(ulong) g_ack;
-__gshared ulong* g_samples;
+__gshared long* g_samples;
 __gshared ulong g_sampleCount;
 
-// Per-thread tally, flushed every LOCAL_FLUSH so a global atomic is not
-// what gets measured (as in dual.d). The tag switch stands in for the
-// consumer dispatching an activation by element kind.
 enum uint LOCAL_FLUSH = 1024;
 struct Tally { uint n; ulong fibers, actors, other; }
 Tally* tally() nothrow @nogc @system { static Tally t; return &t; }
@@ -258,8 +236,8 @@ extern(C) void elemCb(const(ulong)* b, size_t n) nothrow @nogc @system
 
 void recordLatency(ref const Elem e) nothrow @nogc @system
 {
-    immutable now = llvm_readcyclecounter();
-    if (e.gen < g_sampleCount) g_samples[e.gen] = now - e.ptr;
+    immutable dt = ticksToNs(nowTicks() - cast(long) e.ptr);
+    if (e.gen < g_sampleCount) g_samples[e.gen] = dt;
     atomicStore!(MemoryOrder.rel)(g_ack, e.gen + 1);
 }
 
@@ -267,14 +245,6 @@ extern(C) void latCb(const(ulong)* b, size_t n) nothrow @nogc @system
 {
     Elem e = Elem(b[0], b[1], b[2]);
     recordLatency(e);
-}
-
-bool pinTo(uint cpu) nothrow @nogc @system
-{
-    cpu_set_t set;
-    set.__bits[] = 0;
-    CPU_SET(cpu, &set);
-    return sched_setaffinity(0, set.sizeof, &set) == 0;
 }
 
 // ==== configuration ====
@@ -291,8 +261,8 @@ struct Cfg
     uint targetRing;         // latency mode: ring every element goes to
     ulong qs = 4096;         // Farm small quota words
     uint repeats = 3;
-    uint[32] cores;
-    uint ncores;
+    ProcessorId[] cores;
+    bool pin = true;
     bool nSet;
 }
 
@@ -313,7 +283,8 @@ struct Ctx
 {
     Cfg* cfg;
     Role role;
-    uint cpu;
+    ProcessorId cpu;
+    bool doPin;
     uint peers;
     ulong share;             // elements this thread produces
     ulong produced;
@@ -324,7 +295,6 @@ struct Ctx
     uint localLo, localHi;   // rings preferred by same-role threads on this CCD
     ulong rrCounter;
     ulong foreign;           // elements dequeued from a non-preferred ring
-    // rings
     Rings!false* r32;
     ShippedRings* ring;
     AntFarm* farm;
@@ -350,7 +320,6 @@ final class Job
     void run() { threadMain(c); }
 }
 
-// ---- generic enqueue/dequeue over the three implementations
 struct FarmEnds
 {
     Token tok;
@@ -372,12 +341,9 @@ bool enqueue(Impl impl, ref Ctx c, ref FarmEnds fe, ref const Elem e, Callback c
     }
 }
 
-/// One dequeue attempt; `true` when an element was taken (and worked).
 bool dequeue(Impl impl, ref Ctx c, ref FarmEnds fe, bool latency) nothrow @nogc @system
 {
     Elem e;
-    // Look-first: the preferred ring, then the others in order. Under the
-    // local policy the scan stays within this CCD's rings.
     immutable bool localOnly = c.cfg.policy == Policy.local && c.cfg.mode != Mode.latency;
     immutable uint lo = localOnly ? c.localLo : 0;
     immutable uint n = localOnly ? c.localHi - c.localLo + 1 : c.cfg.rings;
@@ -414,7 +380,11 @@ void threadMain(Ctx* c)
     auto cfg = c.cfg;
     immutable impl = cfg.impl;
     tally().n = 0;
-    if (!pinTo(c.cpu)) { fprintf(stderr, "pin to cpu %u failed\n", c.cpu); abort(); }
+    if (c.doPin && pinProcessor(c.cpu) != PinOutcome.pinned)
+    {
+        fprintf(stderr, "pin to cpu %u:%u failed\n", cast(uint) c.cpu.group, cast(uint) c.cpu.lp);
+        abort();
+    }
 
     FarmEnds fe;
     immutable produces = c.role == Role.producer || c.role == Role.dual || c.role == Role.latProducer;
@@ -447,8 +417,6 @@ void threadMain(Ctx* c)
     {
     case Role.producer:
     case Role.dual:
-        // Produce one (dual: then consume one) until the share is written,
-        // then drain until every element is consumed.
         while (atomicLoad!(MemoryOrder.raw)(g_stop) == 0)
         {
             if (produced < c.share)
@@ -486,7 +454,7 @@ void threadMain(Ctx* c)
         foreach (i; 0 .. cfg.n)
         {
             e.tag = 3; e.gen = i;
-            e.ptr = llvm_readcyclecounter();
+            e.ptr = cast(ulong) nowTicks();
             while (!enqueue(impl, *c, fe, e, cb)) { ++stalls; }
             while (atomicLoad!(MemoryOrder.acq)(g_ack) != i + 1)
             {
@@ -517,39 +485,15 @@ void threadMain(Ctx* c)
     }
 }
 
-/// Whether a producing thread may write ring `rr` under its policy.
-bool producesOn(ref Ctx c, uint rr) nothrow @nogc @system
-{
-    if (c.cfg.mode == Mode.latency) return rr == c.cfg.targetRing;
-    final switch (c.cfg.policy)
-    {
-    case Policy.own: return rr == c.pref;
-    case Policy.rr: return true;
-    case Policy.local: return rr >= c.localLo && rr <= c.localHi;
-    }
-}
-
-/// Whether a consuming thread polls ring `rr` under its policy.
-bool consumesOn(ref Ctx c, uint rr) nothrow @nogc @system
-{
-    if (c.cfg.policy == Policy.local && c.cfg.mode != Mode.latency)
-        return rr >= c.localLo && rr <= c.localHi;
-    return true;
-}
-
 Trial runOnce(ref Cfg cfg)
 {
     Trial t;
-    uint nthreads;
-    final switch (cfg.mode)
+    immutable nthreads = threadCount(cfg);
+    if (nthreads == 0 || (cfg.pin && nthreads > cfg.cores.length))
     {
-    case Mode.same: nthreads = 1; break;
-    case Mode.dual: nthreads = cfg.threads; break;
-    case Mode.spmc: nthreads = cfg.threads + 1; break;
-    case Mode.mpsc: nthreads = cfg.threads + 1; break;
-    case Mode.latency: nthreads = 2; break;
+        t.err = "not enough cores for the thread count";
+        return t;
     }
-    if (nthreads == 0 || nthreads > cfg.ncores) { t.err = "not enough cores for the thread count"; return t; }
 
     uint producers, consumers;
     final switch (cfg.mode)
@@ -564,17 +508,40 @@ Trial runOnce(ref Cfg cfg)
     if (cfg.rings == 0 || cfg.cap < cfg.rings) { t.err = "bad rings"; return t; }
     immutable capPer = cast(size_t)(cfg.cap / cfg.rings);
     if (cfg.targetRing >= cfg.rings) { t.err = "target ring out of range"; return t; }
+    if (cfg.rings > MAXR) { t.err = "too many rings"; return t; }
+
     Rings!false r32;
     ShippedRings ring;
     AntFarm* farm;
-    if (cfg.rings > MAXR) { t.err = "too many rings"; return t; }
     final switch (cfg.impl)
     {
-    case Impl.vyukov: if (!r32.init(cfg.rings, capPer)) { t.err = "ring alloc (capacity per ring must be a power of two)"; return t; } break;
-    case Impl.ring: if (!ring.init(cfg.rings, capPer)) { ring.destroy(); t.err = "ring alloc (capacity per ring must be a power of two, 2 to 2^20)"; return t; } break;
+    case Impl.vyukov:
+        if (!r32.init(cfg.rings, capPer))
+        {
+            t.err = "ring alloc (capacity per ring must be a power of two)";
+            return t;
+        }
+        break;
+    case Impl.ring:
+        if (!ring.init(cfg.rings, capPer))
+        {
+            ring.destroy();
+            t.err = "ring alloc (capacity per ring must be a power of two, 2 to 2^20)";
+            return t;
+        }
+        break;
     case Impl.farm:
         farm = AntFarm.create(16, 8, consumers, 0, 0, producers, cfg.qs, 64, false);
         break;
+    }
+    scope (exit)
+    {
+        final switch (cfg.impl)
+        {
+        case Impl.vyukov: r32.destroy(); break;
+        case Impl.ring: ring.destroy(); break;
+        case Impl.farm: farm.destroy(); break;
+        }
     }
 
     atomicStore(g_consumed, 0L);
@@ -585,11 +552,16 @@ Trial runOnce(ref Cfg cfg)
     if (cfg.mode == Mode.latency)
     {
         g_sampleCount = cfg.n;
-        g_samples = cast(ulong*) malloc(cfg.n * ulong.sizeof);
+        g_samples = cast(long*) malloc(cfg.n * long.sizeof);
         foreach (i; 0 .. cfg.n) g_samples[i] = 0;
+    }
+    scope (exit)
+    {
+        if (g_samples !is null) { free(g_samples); g_samples = null; }
     }
 
     auto ctxs = cast(Ctx*) malloc(nthreads * Ctx.sizeof);
+    scope (exit) free(ctxs);
     auto deadline = MonoTime.currTime + 60.seconds;
     size_t cursor;
     uint pi;
@@ -597,23 +569,20 @@ Trial runOnce(ref Cfg cfg)
     {
         Ctx c;
         c.cfg = &cfg;
-        c.cpu = cfg.cores[i];
+        c.doPin = cfg.pin;
+        c.cpu = cfg.cores.length ? cfg.cores[i % cfg.cores.length] : ProcessorId.init;
         c.peers = nthreads;
         c.deadline = deadline;
         c.timedOut = &timedOut;
         c.r32 = &r32; c.ring = &ring; c.farm = farm;
         final switch (cfg.mode)
         {
-        case Mode.same:
-            // One thread: enqueue one, drain. Modelled as dual with one member.
-            c.role = Role.dual; break;
+        case Mode.same: c.role = Role.dual; break;
         case Mode.dual: c.role = Role.dual; break;
         case Mode.spmc: c.role = i == 0 ? Role.producer : Role.consumer; break;
         case Mode.mpsc: c.role = i == 0 ? Role.consumer : Role.producer; break;
         case Mode.latency: c.role = i == 0 ? Role.latConsumer : Role.latProducer; break;
         }
-        // Preferred ring: contiguous blocks of the role's threads, so the
-        // pinned core order (CCD0 first) splits the rings by CCD.
         uint idx, roleCount;
         final switch (c.role)
         {
@@ -634,17 +603,15 @@ Trial runOnce(ref Cfg cfg)
             c.share = cfg.n;
         ctxs[i] = c;
     }
-    // Local ring range: the preferred rings of same-role threads whose core
-    // is on the same CCD (dual threads count as producers).
     foreach (i; 0 .. nthreads)
     {
-        immutable ccd = ctxs[i].cpu / cfg.ccdCores;
+        immutable ccd = ctxs[i].cpu.lp / cfg.ccdCores;
         immutable isProd = ctxs[i].role == Role.producer || ctxs[i].role == Role.dual;
         uint lo = uint.max, hi = 0;
         foreach (j; 0 .. nthreads)
         {
             immutable jProd = ctxs[j].role == Role.producer || ctxs[j].role == Role.dual;
-            if (jProd != isProd || ctxs[j].cpu / cfg.ccdCores != ccd) continue;
+            if (jProd != isProd || ctxs[j].cpu.lp / cfg.ccdCores != ccd) continue;
             if (ctxs[j].pref < lo) lo = ctxs[j].pref;
             if (ctxs[j].pref > hi) hi = ctxs[j].pref;
         }
@@ -668,32 +635,21 @@ Trial runOnce(ref Cfg cfg)
 
     t.secs = (t1 - t0).total!"nsecs" / 1e9;
     ulong produced, stalls, foreign;
-    foreach (i; 0 .. nthreads) { produced += ctxs[i].produced; stalls += ctxs[i].stalls; foreign += ctxs[i].foreign; }
-    immutable consumed = atomicLoad(g_consumed);
-    free(ctxs);
-    final switch (cfg.impl)
+    foreach (i; 0 .. nthreads)
     {
-    case Impl.vyukov: r32.destroy(); break;
-    case Impl.ring: ring.destroy(); break;
-    case Impl.farm: farm.destroy(); break;
+        produced += ctxs[i].produced;
+        stalls += ctxs[i].stalls;
+        foreign += ctxs[i].foreign;
     }
+    immutable consumed = atomicLoad(g_consumed);
     t.foreign = foreign;
 
     if (atomicLoad(timedOut)) { t.err = "TIMEOUT"; return t; }
     if (cfg.mode == Mode.latency)
     {
         if (produced != cfg.n) { t.err = "latency samples short"; return t; }
-        // Convert TSC ticks to ns with a short calibration.
-        immutable c0 = llvm_readcyclecounter();
-        immutable m0 = MonoTime.currTime;
-        while ((MonoTime.currTime - m0) < 200.msecs) {}
-        immutable c1 = llvm_readcyclecounter();
-        immutable m1 = MonoTime.currTime;
-        immutable ticksPerNs = cast(double)(c1 - c0) / (m1 - m0).total!"nsecs";
-        qsort(g_samples, cfg.n, ulong.sizeof, &cmpUlong);
-        double at(double q) { return g_samples[cast(size_t)(q * (cfg.n - 1))] / ticksPerNs; }
-        t.p50 = at(0.50); t.p90 = at(0.90); t.p99 = at(0.99); t.max = g_samples[cfg.n - 1] / ticksPerNs;
-        free(g_samples); g_samples = null;
+        auto q = quantilesOf(g_samples[0 .. cast(size_t) cfg.n]);
+        t.p50 = q.p50; t.p90 = q.p90; t.p99 = q.p99; t.max = q.mx;
     }
     else if (produced != cfg.n || consumed != cast(long) cfg.n)
     {
@@ -706,12 +662,6 @@ Trial runOnce(ref Cfg cfg)
     return t;
 }
 
-extern(C) int cmpUlong(scope const void* a, scope const void* b) nothrow @nogc
-{
-    immutable x = *cast(const ulong*) a, y = *cast(const ulong*) b;
-    return x < y ? -1 : (x > y ? 1 : 0);
-}
-
 Trial runMedian(ref Cfg cfg)
 {
     Trial[8] rs;
@@ -721,15 +671,9 @@ Trial runMedian(ref Cfg cfg)
         rs[n++] = runOnce(cfg);
         if (!rs[n - 1].ok) return rs[n - 1];
     }
-    // Median by throughput, or by p50 for latency.
-    foreach (i; 0 .. n)
-        foreach (j; i + 1 .. n)
-        {
-            immutable ki = cfg.mode == Mode.latency ? rs[i].p50 : rs[i].mops;
-            immutable kj = cfg.mode == Mode.latency ? rs[j].p50 : rs[j].mops;
-            if (kj < ki) { auto tmp = rs[i]; rs[i] = rs[j]; rs[j] = tmp; }
-        }
-    return rs[n / 2];
+    return cfg.mode == Mode.latency
+        ? medianBy!(t => t.p50)(rs[0 .. n])
+        : medianBy!(t => t.mops)(rs[0 .. n]);
 }
 
 const(char)* implName(Impl i) { final switch (i) { case Impl.vyukov: return "vyukov32"; case Impl.ring: return "ring"; case Impl.farm: return "farm"; } }
@@ -779,39 +723,31 @@ void printRow(ref Cfg c, ref Trial t)
 
 Cfg parseArgs(string[] args)
 {
-    import std.string : toStringz;
-    import std.algorithm : splitter;
-    import std.conv : to;
-
     Cfg c;
-    foreach (i; 0 .. 16) c.cores[i] = cast(uint) i;
-    c.ncores = 16;
+    auto topo = discover();
+    foreach (p; orderedEligibleProcessors(topo))
+        c.cores ~= p.id;
     for (size_t i = 1; i < args.length; ++i)
     {
         auto a = args[i];
+        if (a == "--no-pin") { c.pin = false; continue; }
         if (i + 1 >= args.length) break;
         auto v = args[++i];
-        auto numeric = toStringz(v);
         if (a == "--impl")
             c.impl = v == "vyukov" ? Impl.vyukov : v == "ring" ? Impl.ring : Impl.farm;
         else if (a == "--mode")
             c.mode = v == "same" ? Mode.same : v == "dual" ? Mode.dual : v == "spmc" ? Mode.spmc
                 : v == "mpsc" ? Mode.mpsc : Mode.latency;
-        else if (a == "--threads") c.threads = cast(uint) atoi(numeric);
-        else if (a == "--n") { c.n = strtoull(numeric, null, 0); c.nSet = true; }
-        else if (a == "--cap") c.cap = strtoull(numeric, null, 0);
-        else if (a == "--rings") c.rings = cast(uint) atoi(numeric);
+        else if (a == "--threads") c.threads = parseUint(v);
+        else if (a == "--n") { c.n = parseUlong(v); c.nSet = true; }
+        else if (a == "--cap") c.cap = parseUlong(v);
+        else if (a == "--rings") c.rings = parseUint(v);
         else if (a == "--policy") c.policy = v == "rr" ? Policy.rr : v == "local" ? Policy.local : Policy.own;
-        else if (a == "--ccd-cores") c.ccdCores = cast(uint) atoi(numeric);
-        else if (a == "--target-ring") c.targetRing = cast(uint) atoi(numeric);
-        else if (a == "--qs") c.qs = strtoull(numeric, null, 0);
-        else if (a == "--repeats") c.repeats = cast(uint) atoi(numeric);
-        else if (a == "--cores")
-        {
-            c.ncores = 0;
-            foreach (part; v.splitter(','))
-                if (c.ncores < c.cores.length) c.cores[c.ncores++] = part.to!uint;
-        }
+        else if (a == "--ccd-cores") c.ccdCores = parseUint(v);
+        else if (a == "--target-ring") c.targetRing = parseUint(v);
+        else if (a == "--qs") c.qs = parseUlong(v);
+        else if (a == "--repeats") c.repeats = parseUint(v);
+        else if (a == "--cores") c.cores = parseCpuList(v);
         else --i;
     }
     if (c.repeats == 0 || c.repeats > 8) c.repeats = 3;

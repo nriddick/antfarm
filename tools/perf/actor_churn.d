@@ -2,6 +2,9 @@
  + Sustained create -> dispatch -> retire -> reclaim benchmark.
  + Farm, runtime, metadata, and consumer threads survive across cycles; actor
  + state is allocated and reclaimed every cycle. See README.md for timing details.
+ +
+ + Intentionally self-contained in a single source file (no imports from
+ + tools/perf/*.d) so perf_gate.py can compile it across git worktrees.
  +/
 module actor_churn;
 
@@ -29,8 +32,6 @@ version (AntfarmMimallocV3)
     private extern(C) void mi_thread_set_in_threadpool() nothrow @nogc @system;
     private extern(C) c_long mi_option_get(int option) nothrow @nogc @system;
 
-    // Diagnostic control: match cRuntime's rounded size and 64-byte alignment.
-    // The ordinary mimalloc mode uses the adapter's exact size/alignment.
     private void* mimalloc64Allocate(void*, size_t bytes, size_t alignment)
         nothrow @nogc @system
     {
@@ -47,10 +48,6 @@ version (AntfarmMimallocV3)
     }
 }
 
-// Option-screen hook: ANTFARM_CHURN_MI_THREADPOOL=1 marks the controller and
-// every consumer as mimalloc threadpool threads before their first actor
-// allocation. Other options use MIMALLOC_* environment variables, which
-// mimalloc reads before any theap caches them.
 private bool threadpoolRequested() nothrow @nogc @system
 {
     import core.stdc.stdlib : getenv;
@@ -66,14 +63,9 @@ private void markThreadpoolThread() nothrow @nogc @system
 
 version (AntfarmMimallocV3)
 {
-    // Diagnostic allocator (never for timing): the mimalloc adapter plus a
-    // prefix holding the allocating thread, so it can count frees issued by a
-    // different thread than the allocation's. That is antfarm's cross-thread
-    // free traffic; mimalloc may still free locally or remotely depending on
-    // page ownership. The prefix changes size classes and adds shared counters.
     private shared ulong countAllocations, countFrees, countCrossFrees, countCrossBytes;
     private shared size_t countThreads;
-    private size_t countThread; // thread-local, assigned on first use
+    private size_t countThread;
 
     private size_t countingThread() nothrow @nogc @system
     {
@@ -113,9 +105,6 @@ version (AntfarmMimallocV3)
     }
 }
 
-// Peak resident set (VmHWM) and, in mimalloc builds, the effective values of
-// the screened options, printed once at exit. Option indices are mi_option_t
-// ordinals from the pinned v3.7.0 header (unchanged since v3.5.3).
 private void reportProcess(string allocatorName)
 {
     version (linux)
@@ -211,10 +200,8 @@ private PrivateRootDisposition dtorActivate(scope ref PrivateBorrow!DtorState,
     return PrivateRootDisposition.finish;
 }
 
-// Opt-in cohort slabs (`*-slab` modes). This source also builds against
-// runtimes without PrivateStateStorage; there the slab modes run perObject
-// cohorts and print storage=perObject, so a base/candidate gate on a slab mode
-// compares per-object (base) with slab (candidate) storage on one harness.
+// Opt-in cohort slabs (`*-slab` modes). Also builds against runtimes without
+// PrivateStateStorage, running perObject cohorts there.
 static if (__traits(compiles, PrivateStateStorage.cohortSlab))
 {
     enum slabSupported = true;
@@ -246,11 +233,7 @@ private string storageName(bool slab)
     return slab && slabSupported ? "cohortSlab" : "perObject";
 }
 
-// Opt-in root slabs (`private-slab`, `private-remote-slab`). As for cohort
-// slabs, this source also builds against runtimes whose PrivateRootPark has
-// no storage parameter; there the slab modes run per-object roots and print
-// storage=perObject, so a base/candidate gate on a slab mode compares
-// per-object (base) with slab (candidate) root storage on one harness.
+// Opt-in root slabs (`private-slab`, `private-remote-slab`).
 static if (__traits(compiles, PrivateRootPark!(State, privateActivate,
     PrivateRootReclamation.emitter, PrivateStateStorage.cohortSlab)))
 {
@@ -278,56 +261,114 @@ else
     }
 }
 
-// private-slab / private-remote-slab: the private and private-remote
-// workloads with cohortSlab root state. Same spawn-all-then-pump cycle,
-// verification and rate as the main loop's private modes; the root slab is
-// reserved once at park create and freed at destroy, so no cycle allocates.
-private void runPrivateRoots(PrivateRootReclamation reclaim)(AntFarm* farm, ActorAllocator allocator,
-    ref Token token, ref ConsumerView view, string mode, Completion[] completions, double duration,
-    uint consumers, size_t batch, size_t warmups, string allocatorName, const(ProcessorId)[] cpus,
-    uint rootHint)
+private struct Timing
 {
-    immutable count = completions.length;
-    auto park = createRootSlabPark!reclaim(farm, count, batch, allocator);
-    enforce(park !is null, "private slab park allocation failed");
-    scope(exit) park.destroy();
-    ulong cycle;
-    void runCycle()
-    {
-        ++cycle;
-        auto deadline = MonoTime.currTime + 60.seconds;
-        foreach (i; 0 .. count)
-            enforce(park.spawn(State(&completions[i], cycle)) == PrivateSpawnResult.spawned,
-                "private creation failed");
-        while (park.live != 0)
-        {
-            pumpRoot(park, token, batch, rootHint);
-            if (consumers == 0) while (view.consumeNext()) {}
-            else pause();
-            enforce(MonoTime.currTime < deadline, "private lifecycle timed out");
-        }
-        foreach (ref completion; completions)
-            enforce(atomicLoad!(MemoryOrder.acq)(completion.stamp) == cycle
-                && completion.calls == cycle, "private count mismatch");
-    }
-    foreach (_; 0 .. warmups) runCycle();
-    immutable start = MonoTime.currTime;
     ulong rounds;
     double elapsed;
-    do
+}
+
+private struct ChurnEnv
+{
+    AntFarm* farm;
+    ActorAllocator allocator;
+    Token* token;
+    ConsumerView* view;
+    string mode;
+    Completion[] completions;
+    size_t count;
+    double duration;
+    uint consumers;
+    size_t batch;
+    size_t warmups;
+    string allocatorName;
+    const(ProcessorId)[] cpus;
+    uint rootHint;
+
+    void consume()
     {
-        runCycle();
-        ++rounds;
-        elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
-    immutable actorCycles = cast(double) count * rounds;
-    writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s storage=%s",
-        mode, count, consumers, batch, warmups, State.sizeof, State.alignof,
-        allocatorName, farm.usedLargePages, cpus, rootSlabSupported ? "cohortSlab" : "perObject");
+        if (consumers == 0)
+            while (view.consumeNext()) {}
+        else
+            pause();
+    }
+
+    void drainPark(Park)(Park park, MonoTime deadline, string timeoutMsg)
+    {
+        while (park.live != 0)
+        {
+            pumpRoot(park, *token, batch, rootHint);
+            consume();
+            enforce(MonoTime.currTime < deadline, timeoutMsg);
+        }
+    }
+
+    void verifyCompletions(ulong cycle, ulong expectedCalls, string mismatchMsg)
+    {
+        foreach (ref completion; completions)
+            enforce(atomicLoad!(MemoryOrder.acq)(completion.stamp) == cycle
+                && completion.calls == expectedCalls, mismatchMsg);
+    }
+
+    Timing measure(scope void delegate() runCycle)
+    {
+        foreach (_; 0 .. warmups) runCycle();
+        immutable start = MonoTime.currTime;
+        Timing t;
+        do
+        {
+            runCycle();
+            ++t.rounds;
+            t.elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
+        } while (t.elapsed < duration);
+        return t;
+    }
+}
+
+// private, private-remote, dtor, private-slab, private-remote-slab.
+private void runPrivateRoots(PrivateRootReclamation reclaim, bool slab, bool isDtor = false)(
+    ref ChurnEnv env)
+{
+    static if (isDtor)
+        auto park = PrivateRootPark!(DtorState, dtorActivate).create(
+            env.farm, env.count, env.batch, env.allocator);
+    else static if (slab)
+        auto park = createRootSlabPark!reclaim(env.farm, env.count, env.batch, env.allocator);
+    else
+        auto park = PrivateRootPark!(State, privateActivate, reclaim).create(
+            env.farm, env.count, env.batch, env.allocator);
+    enforce(park !is null, "private park allocation failed");
+    scope(exit) park.destroy();
+
+    ulong cycle;
+    auto t = env.measure({
+        ++cycle;
+        auto deadline = MonoTime.currTime + 60.seconds;
+        foreach (i; 0 .. env.count)
+        {
+            static if (isDtor)
+                enforce(park.spawn(DtorState(&env.completions[i], cycle)) == PrivateSpawnResult.spawned,
+                    "destructor creation failed");
+            else
+                enforce(park.spawn(State(&env.completions[i], cycle)) == PrivateSpawnResult.spawned,
+                    "private creation failed");
+        }
+        env.drainPark(park, deadline, "private lifecycle timed out");
+        env.verifyCompletions(cycle, cycle, "private count mismatch");
+    });
+
+    immutable actorCycles = cast(double) env.count * t.rounds;
+    static if (slab)
+        writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s storage=%s",
+            env.mode, env.count, env.consumers, env.batch, env.warmups, State.sizeof, State.alignof,
+            env.allocatorName, env.farm.usedLargePages, env.cpus, rootSlabSupported ? "cohortSlab" : "perObject");
+    else
+        writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s",
+            env.mode, env.count, env.consumers, env.batch, env.warmups, State.sizeof, State.alignof,
+            env.allocatorName, env.farm.usedLargePages, env.cpus);
     writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f cycles/s=%.2f",
-        rounds, elapsed, actorCycles / elapsed / 1e6, elapsed * 1e9 / actorCycles, rounds / elapsed);
+        t.rounds, t.elapsed, actorCycles / t.elapsed / 1e6, t.elapsed * 1e9 / actorCycles, t.rounds / t.elapsed);
     writefln("verified_actor_cycles=%s extra_parents_per_cycle=0 retirement=%s phases=overlap",
-        cycle * count, reclaim == PrivateRootReclamation.consumer ? "consumer_free" : "emitter_free");
+        cycle * env.count, reclaim == PrivateRootReclamation.consumer ? "consumer_free" : "emitter_free");
 }
 
 private struct TreeState(bool slab = false)
@@ -358,6 +399,45 @@ private PrivateRootDisposition treeActivate(bool waitChildren, bool slab = false
     static if (waitChildren) return PrivateRootDisposition.finish;
     else return actor.value.children.finished(context)
         ? PrivateRootDisposition.finish : PrivateRootDisposition.again;
+}
+
+// tree, tree-wait, tree-slab, tree-wait-slab.
+private void runTree(bool waitChildren, bool slab)(ref ChurnEnv env)
+{
+    immutable parents = (env.count - 1) / env.batch + 1;
+    auto park = PrivateRootPark!(TreeState!slab, treeActivate!(waitChildren, slab))
+        .create(env.farm, parents, env.batch, env.allocator);
+    enforce(park !is null, "private tree park allocation failed");
+    scope(exit) park.destroy();
+
+    ulong cycle;
+    auto t = env.measure({
+        ++cycle;
+        auto deadline = MonoTime.currTime + 60.seconds;
+        foreach (i; 0 .. parents)
+        {
+            immutable offset = i * env.batch;
+            immutable children = env.count - offset < env.batch ? env.count - offset : env.batch;
+            enforce(park.spawn(TreeState!slab(env.completions.ptr + offset, children, cycle, null))
+                == PrivateSpawnResult.spawned, "private parent creation failed");
+        }
+        env.drainPark(park, deadline, "private lifecycle timed out");
+        env.verifyCompletions(cycle, cycle, "private count mismatch");
+    });
+
+    immutable actorCycles = cast(double) env.count * t.rounds;
+    static if (slab)
+        writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s storage=%s",
+            env.mode, env.count, env.consumers, env.batch, env.warmups, State.sizeof, State.alignof,
+            env.allocatorName, env.farm.usedLargePages, env.cpus, storageName(slab));
+    else
+        writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s",
+            env.mode, env.count, env.consumers, env.batch, env.warmups, State.sizeof, State.alignof,
+            env.allocatorName, env.farm.usedLargePages, env.cpus);
+    writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f cycles/s=%.2f",
+        t.rounds, t.elapsed, actorCycles / t.elapsed / 1e6, t.elapsed * 1e9 / actorCycles, t.rounds / t.elapsed);
+    writefln("verified_actor_cycles=%s extra_parents_per_cycle=%s retirement=children_consumer_free phases=overlap",
+        cycle * env.count, parents);
 }
 
 private enum foldFanout = 8;
@@ -448,122 +528,38 @@ private PrivateRootDisposition foldRoot(bool continuation, bool slab)(scope ref 
     return PrivateRootDisposition.finish;
 }
 
-private void runFoldTree(bool continuation, bool slab = false)(AntFarm* farm, ActorAllocator allocator,
-    ref Token token, ref ConsumerView view, string mode, Completion[] completions, double duration,
-    uint consumers, size_t batch, size_t warmups, string allocatorName, const(ProcessorId)[] cpus,
-    uint rootHint)
+private void runFoldTree(bool continuation, bool slab = false)(ref ChurnEnv env)
 {
-    immutable count = completions.length;
-    immutable parents = (count - 1) / batch + 1;
-    auto park = PrivateRootPark!(FoldRoot!slab, foldRoot!(continuation, slab)).create(farm, parents, batch, allocator);
+    immutable parents = (env.count - 1) / env.batch + 1;
+    auto park = PrivateRootPark!(FoldRoot!slab, foldRoot!(continuation, slab)).create(
+        env.farm, parents, env.batch, env.allocator);
     enforce(park !is null, "fold root park allocation failed");
     scope(exit) park.destroy();
+
     ulong cycle;
-    void runCycle()
-    {
+    auto t = env.measure({
         ++cycle;
         auto deadline = MonoTime.currTime + 60.seconds;
         foreach (i; 0 .. parents)
         {
-            immutable offset = i * batch;
-            immutable leaves = count - offset < batch ? count - offset : batch;
-            enforce(park.spawn(FoldRoot!slab(completions.ptr + offset, leaves, cycle))
+            immutable offset = i * env.batch;
+            immutable leaves = env.count - offset < env.batch ? env.count - offset : env.batch;
+            enforce(park.spawn(FoldRoot!slab(env.completions.ptr + offset, leaves, cycle))
                 == PrivateSpawnResult.spawned, "fold root spawn failed");
         }
-        while (park.live != 0)
-        {
-            pumpRoot(park, token, batch, rootHint);
-            if (consumers == 0) while (view.consumeNext()) {}
-            else pause();
-            enforce(MonoTime.currTime < deadline, "fold tree timed out");
-        }
-        foreach (ref completion; completions)
-            enforce(atomicLoad!(MemoryOrder.acq)(completion.stamp) == cycle
-                && completion.calls == cycle, "fold leaf count mismatch");
-    }
-    foreach (_; 0 .. warmups) runCycle();
-    immutable start = MonoTime.currTime;
-    ulong rounds;
-    double elapsed;
-    do
-    {
-        runCycle();
-        ++rounds;
-        elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
-    immutable leafCycles = cast(double) count * rounds;
+        env.drainPark(park, deadline, "fold tree timed out");
+        env.verifyCompletions(cycle, cycle, "fold leaf count mismatch");
+    });
+
+    immutable leafCycles = cast(double) env.count * t.rounds;
     writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s allocator=%s hugePages=%s cpus=%s fanout=%s storage=%s",
-        mode, count, consumers, batch, warmups, allocatorName, farm.usedLargePages, cpus, foldFanout,
-        storageName(slab));
+        env.mode, env.count, env.consumers, env.batch, env.warmups, env.allocatorName,
+        env.farm.usedLargePages, env.cpus, foldFanout, storageName(slab));
     writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f verified_actor_cycles=%s root_waves_per_cycle=%s",
-        rounds, elapsed, leafCycles / elapsed / 1e6, elapsed * 1e9 / leafCycles,
-        cycle * count, parents * (continuation ? 1 : 2));
+        t.rounds, t.elapsed, leafCycles / t.elapsed / 1e6, t.elapsed * 1e9 / leafCycles,
+        cycle * env.count, parents * (continuation ? 1 : 2));
 }
 
-// tree-slab / tree-wait-slab: the tree and tree-wait workloads with
-// cohortSlab children (perObject on runtimes without it). Same verification
-// and rate as tree; the parent's slab is reserved at create and freed when the
-// parent finishes.
-private void runTree(bool waitChildren, bool slab)(AntFarm* farm, ActorAllocator allocator,
-    ref Token token, ref ConsumerView view, string mode, Completion[] completions, double duration,
-    uint consumers, size_t batch, size_t warmups, string allocatorName, const(ProcessorId)[] cpus,
-    uint rootHint)
-{
-    immutable count = completions.length;
-    immutable parents = (count - 1) / batch + 1;
-    auto park = PrivateRootPark!(TreeState!slab, treeActivate!(waitChildren, slab))
-        .create(farm, parents, batch, allocator);
-    enforce(park !is null, "private tree park allocation failed");
-    scope(exit) park.destroy();
-    ulong cycle;
-    void runCycle()
-    {
-        ++cycle;
-        auto deadline = MonoTime.currTime + 60.seconds;
-        foreach (i; 0 .. parents)
-        {
-            immutable offset = i * batch;
-            immutable children = count - offset < batch ? count - offset : batch;
-            enforce(park.spawn(TreeState!slab(completions.ptr + offset, children, cycle, null))
-                == PrivateSpawnResult.spawned, "private parent creation failed");
-        }
-        while (park.live != 0)
-        {
-            pumpRoot(park, token, batch, rootHint);
-            if (consumers == 0) while (view.consumeNext()) {}
-            else pause();
-            enforce(MonoTime.currTime < deadline, "private lifecycle timed out");
-        }
-        foreach (ref completion; completions)
-            enforce(atomicLoad!(MemoryOrder.acq)(completion.stamp) == cycle
-                && completion.calls == cycle, "private count mismatch");
-    }
-    foreach (_; 0 .. warmups) runCycle();
-    immutable start = MonoTime.currTime;
-    ulong rounds;
-    double elapsed;
-    do
-    {
-        runCycle();
-        ++rounds;
-        elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
-    immutable actorCycles = cast(double) count * rounds;
-    writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s storage=%s",
-        mode, count, consumers, batch, warmups, State.sizeof, State.alignof,
-        allocatorName, farm.usedLargePages, cpus, storageName(slab));
-    writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f cycles/s=%.2f",
-        rounds, elapsed, actorCycles / elapsed / 1e6, elapsed * 1e9 / actorCycles, rounds / elapsed);
-    writefln("verified_actor_cycles=%s extra_parents_per_cycle=%s retirement=children_consumer_free phases=overlap",
-        cycle * count, parents);
-}
-
-// tree-refill / tree-refill-slab: each parent creates one cohort and refills
-// it refillWaves times: spawn every member, startFinal, waitChildren, then
-// respawn into the slots the joined retiring wave released. One cohort
-// create/dispose (and, for slab storage, one slab allocation/free) serves
-// refillWaves full waves. The rate counts leaf lifetimes, including the
-// parents' creation and cohort setup/teardown.
 private enum refillWaves = 8;
 private struct RefillState(bool slab)
 {
@@ -594,61 +590,38 @@ private PrivateRootDisposition refillActivate(bool slab)(scope ref PrivateBorrow
     }
 }
 
-private void runRefill(bool slab)(AntFarm* farm, ActorAllocator allocator, ref Token token,
-    ref ConsumerView view, string mode, Completion[] completions, double duration,
-    uint consumers, size_t batch, size_t warmups, string allocatorName, const(ProcessorId)[] cpus,
-    uint rootHint)
+private void runRefill(bool slab)(ref ChurnEnv env)
 {
-    immutable count = completions.length;
-    immutable parents = (count - 1) / batch + 1;
-    auto park = PrivateRootPark!(RefillState!slab, refillActivate!slab).create(farm, parents, batch, allocator);
+    immutable parents = (env.count - 1) / env.batch + 1;
+    auto park = PrivateRootPark!(RefillState!slab, refillActivate!slab).create(
+        env.farm, parents, env.batch, env.allocator);
     enforce(park !is null, "refill root park allocation failed");
     scope(exit) park.destroy();
+
     ulong cycle;
-    void runCycle()
-    {
+    auto t = env.measure({
         ++cycle;
         auto deadline = MonoTime.currTime + 60.seconds;
         foreach (i; 0 .. parents)
         {
-            immutable offset = i * batch;
-            immutable leaves = count - offset < batch ? count - offset : batch;
-            enforce(park.spawn(RefillState!slab(completions.ptr + offset, leaves, cycle))
+            immutable offset = i * env.batch;
+            immutable leaves = env.count - offset < env.batch ? env.count - offset : env.batch;
+            enforce(park.spawn(RefillState!slab(env.completions.ptr + offset, leaves, cycle))
                 == PrivateSpawnResult.spawned, "refill root spawn failed");
         }
-        while (park.live != 0)
-        {
-            pumpRoot(park, token, batch, rootHint);
-            if (consumers == 0) while (view.consumeNext()) {}
-            else pause();
-            enforce(MonoTime.currTime < deadline, "refill tree timed out");
-        }
-        foreach (ref completion; completions)
-            enforce(atomicLoad!(MemoryOrder.acq)(completion.stamp) == cycle
-                && completion.calls == cycle * refillWaves, "refill leaf count mismatch");
-    }
-    foreach (_; 0 .. warmups) runCycle();
-    immutable start = MonoTime.currTime;
-    ulong rounds;
-    double elapsed;
-    do
-    {
-        runCycle();
-        ++rounds;
-        elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
-    immutable leafCycles = cast(double) count * refillWaves * rounds;
+        env.drainPark(park, deadline, "refill tree timed out");
+        env.verifyCompletions(cycle, cycle * refillWaves, "refill leaf count mismatch");
+    });
+
+    immutable leafCycles = cast(double) env.count * refillWaves * t.rounds;
     writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s allocator=%s hugePages=%s cpus=%s refill_waves=%s storage=%s",
-        mode, count, consumers, batch, warmups, allocatorName, farm.usedLargePages, cpus,
-        refillWaves, storageName(slab));
+        env.mode, env.count, env.consumers, env.batch, env.warmups, env.allocatorName,
+        env.farm.usedLargePages, env.cpus, refillWaves, storageName(slab));
     writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f verified_actor_cycles=%s cohorts_per_cycle=%s",
-        rounds, elapsed, leafCycles / elapsed / 1e6, elapsed * 1e9 / leafCycles,
-        cycle * count * refillWaves, parents);
+        t.rounds, t.elapsed, leafCycles / t.elapsed / 1e6, t.elapsed * 1e9 / leafCycles,
+        cycle * env.count * refillWaves, parents);
 }
 
-// tree-cancel: each root retires its leaves with startFinal in eight tables.
-// The middle leaf cancels its peers, so the emitter retires the rest of the
-// wave with cleanup tables and the root joins as usual.
 private enum cancelTreeTables = 8;
 private struct CancelLeaf
 {
@@ -696,63 +669,42 @@ private PrivateRootDisposition cancelTreeActivate(scope ref PrivateBorrow!Cancel
     }
 }
 
-private void runCancelTree(AntFarm* farm, ActorAllocator allocator, ref Token token,
-    ref ConsumerView view, string mode, Completion[] completions, double duration,
-    uint consumers, size_t batch, size_t warmups, string allocatorName, const(ProcessorId)[] cpus,
-    uint rootHint)
+private void runCancelTree(ref ChurnEnv env)
 {
-    immutable count = completions.length;
-    immutable parents = (count - 1) / batch + 1;
-    auto park = PrivateRootPark!(CancelTreeState, cancelTreeActivate).create(farm, parents, batch, allocator);
+    immutable parents = (env.count - 1) / env.batch + 1;
+    auto park = PrivateRootPark!(CancelTreeState, cancelTreeActivate).create(
+        env.farm, parents, env.batch, env.allocator);
     enforce(park !is null, "cancel tree root park allocation failed");
     scope(exit) park.destroy();
     auto dispatched = new ulong[parents];
+
     ulong cycle;
-    void runCycle()
-    {
+    auto t = env.measure({
         ++cycle;
         auto deadline = MonoTime.currTime + 60.seconds;
         foreach (i; 0 .. parents)
         {
-            immutable offset = i * batch;
-            immutable leaves = count - offset < batch ? count - offset : batch;
-            enforce(park.spawn(CancelTreeState(completions.ptr + offset, leaves, cycle,
+            immutable offset = i * env.batch;
+            immutable leaves = env.count - offset < env.batch ? env.count - offset : env.batch;
+            enforce(park.spawn(CancelTreeState(env.completions.ptr + offset, leaves, cycle,
                 &dispatched[i])) == PrivateSpawnResult.spawned, "cancel tree root spawn failed");
         }
-        while (park.live != 0)
-        {
-            pumpRoot(park, token, batch, rootHint);
-            if (consumers == 0) while (view.consumeNext()) {}
-            else pause();
-            enforce(MonoTime.currTime < deadline, "cancel tree timed out");
-        }
-    }
-    foreach (_; 0 .. warmups) runCycle();
-    immutable start = MonoTime.currTime;
-    ulong rounds;
-    double elapsed;
-    do
-    {
-        runCycle();
-        ++rounds;
-        elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
+        env.drainPark(park, deadline, "cancel tree timed out");
+    });
+
     ulong calls, operated;
-    foreach (ref completion; completions) calls += completion.calls;
+    foreach (ref completion; env.completions) calls += completion.calls;
     foreach (value; dispatched) operated += value;
     enforce(calls == operated, "cancel tree dispatched count mismatch");
-    immutable leafCycles = cast(double) count * rounds;
+    immutable leafCycles = cast(double) env.count * t.rounds;
     writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s allocator=%s hugePages=%s cpus=%s tables=%s",
-        mode, count, consumers, batch, warmups, allocatorName, farm.usedLargePages, cpus, cancelTreeTables);
+        env.mode, env.count, env.consumers, env.batch, env.warmups, env.allocatorName,
+        env.farm.usedLargePages, env.cpus, cancelTreeTables);
     writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f dispatched_fraction=%.4f verified_operated=%s",
-        rounds, elapsed, leafCycles / elapsed / 1e6, elapsed * 1e9 / leafCycles,
-        operated / (cast(double) count * cycle), operated);
+        t.rounds, t.elapsed, leafCycles / t.elapsed / 1e6, t.elapsed * 1e9 / leafCycles,
+        operated / (cast(double) env.count * cycle), operated);
 }
 
-// private-tracked (U5 churn): one tracked root per request with a deadline an
-// hour away, so every cancel check reads the clock. The root checks cancelled
-// once, operates and finishes; the drain pumps and takes each outcome and
-// verifies it completed. Compare with `private` for the cost of tracking.
 private PrivateRootDisposition trackedActivate(scope ref PrivateBorrow!State actor,
     scope ref PrivateContext context) nothrow @nogc @system
 {
@@ -760,36 +712,31 @@ private PrivateRootDisposition trackedActivate(scope ref PrivateBorrow!State act
     return privateActivate(actor, context);
 }
 
-private void runTracked(AntFarm* farm, ActorAllocator allocator, ref Token token,
-    ref ConsumerView view, string mode, Completion[] completions, double duration,
-    uint consumers, size_t batch, size_t warmups, string allocatorName, const(ProcessorId)[] cpus,
-    uint rootHint)
+private void runTracked(ref ChurnEnv env)
 {
-    immutable count = completions.length;
     PrivateRootOptions options;
-    options.batchLimit = batch;
-    options.allocator = allocator;
+    options.batchLimit = env.batch;
+    options.allocator = env.allocator;
     options.tracking = true;
-    auto park = PrivateRootPark!(State, trackedActivate).create(farm, count, options);
+    auto park = PrivateRootPark!(State, trackedActivate).create(env.farm, env.count, options);
     enforce(park !is null, "tracked root park allocation failed");
     scope(exit) park.destroy();
+
     ulong cycle, outcomes;
-    void runCycle()
-    {
+    auto t = env.measure({
         ++cycle;
         auto deadline = MonoTime.currTime + 60.seconds;
         immutable due = MonoTime.currTime + 3600.seconds;
-        foreach (i; 0 .. count)
+        foreach (i; 0 .. env.count)
         {
             PrivateRootHandle root;
-            enforce(park.spawn(State(&completions[i], cycle), root, due) == PrivateSpawnResult.spawned,
+            enforce(park.spawn(State(&env.completions[i], cycle), root, due) == PrivateSpawnResult.spawned,
                 "tracked root spawn failed");
         }
         while (park.live != 0)
         {
-            pumpRoot(park, token, batch, rootHint);
-            if (consumers == 0) while (view.consumeNext()) {}
-            else pause();
+            pumpRoot(park, *env.token, env.batch, env.rootHint);
+            env.consume();
             PrivateRootOutcome outcome;
             while (park.takeOutcome(outcome))
             {
@@ -798,26 +745,17 @@ private void runTracked(AntFarm* farm, ActorAllocator allocator, ref Token token
             }
             enforce(MonoTime.currTime < deadline, "tracked lifecycle timed out");
         }
-        foreach (ref completion; completions)
-            enforce(atomicLoad!(MemoryOrder.acq)(completion.stamp) == cycle
-                && completion.calls == cycle, "tracked count mismatch");
-    }
-    foreach (_; 0 .. warmups) runCycle();
-    immutable start = MonoTime.currTime;
-    ulong rounds;
-    double elapsed;
-    do
-    {
-        runCycle();
-        ++rounds;
-        elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
-    enforce(outcomes == cycle * count, "tracked outcome count mismatch");
-    immutable actorCycles = cast(double) count * rounds;
+        env.verifyCompletions(cycle, cycle, "tracked count mismatch");
+    });
+
+    enforce(outcomes == cycle * env.count, "tracked outcome count mismatch");
+    immutable actorCycles = cast(double) env.count * t.rounds;
     writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s allocator=%s hugePages=%s cpus=%s",
-        mode, count, consumers, batch, warmups, allocatorName, farm.usedLargePages, cpus);
+        env.mode, env.count, env.consumers, env.batch, env.warmups, env.allocatorName,
+        env.farm.usedLargePages, env.cpus);
     writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f cycles/s=%.2f verified_outcomes=%s",
-        rounds, elapsed, actorCycles / elapsed / 1e6, elapsed * 1e9 / actorCycles, rounds / elapsed, outcomes);
+        t.rounds, t.elapsed, actorCycles / t.elapsed / 1e6, t.elapsed * 1e9 / actorCycles,
+        t.rounds / t.elapsed, outcomes);
 }
 
 private enum SubsetKind : ubyte { selected, reservedWhole, plainWhole }
@@ -871,28 +809,27 @@ private PrivateRootDisposition subsetActivate(scope ref PrivateBorrow!SubsetStat
     return PrivateRootDisposition.waitChildren;
 }
 
-private void runSubset(AntFarm* farm, ActorAllocator allocator, ref Token token,
-    ref ConsumerView view, string mode, size_t count, double duration, uint consumers,
-    size_t batch, size_t warmups, string allocatorName, const(ProcessorId)[] cpus, uint percent,
-    uint rootHint)
+private void runSubset(ref ChurnEnv env, uint percent)
 {
-    auto kind = mode == "subset" ? SubsetKind.selected
-        : mode == "subset-whole" ? SubsetKind.reservedWhole : SubsetKind.plainWhole;
-    immutable selected = kind == SubsetKind.selected ? cast(size_t) (cast(ulong) count * percent / 100) : count;
+    auto kind = env.mode == "subset" ? SubsetKind.selected
+        : env.mode == "subset-whole" ? SubsetKind.reservedWhole : SubsetKind.plainWhole;
+    immutable selected = kind == SubsetKind.selected
+        ? cast(size_t)(cast(ulong) env.count * percent / 100) : env.count;
     enforce(selected != 0, "subset percentage must select at least one member");
     auto members = new uint[selected];
-    foreach (i; 0 .. selected) members[i] = cast(uint) (count - 1 - i);
+    foreach (i; 0 .. selected) members[i] = cast(uint)(env.count - 1 - i);
     SubsetControl control;
-    auto park = PrivateRootPark!(SubsetState, subsetActivate).create(farm, 1, batch, allocator);
+    auto park = PrivateRootPark!(SubsetState, subsetActivate).create(
+        env.farm, 1, env.batch, env.allocator);
     enforce(park !is null, "subset root allocation failed");
     scope(exit) park.destroy();
-    enforce(park.spawn(SubsetState(null, &control, members, count, 0, kind)) == PrivateSpawnResult.spawned,
-        "subset root spawn failed");
+    enforce(park.spawn(SubsetState(null, &control, members, env.count, 0, kind))
+        == PrivateSpawnResult.spawned, "subset root spawn failed");
+
     void pump()
     {
-        pumpRoot(park, token, batch, rootHint);
-        if (consumers == 0) while (view.consumeNext()) {}
-        else pause();
+        pumpRoot(park, *env.token, env.batch, env.rootHint);
+        env.consume();
     }
     auto deadline = MonoTime.currTime + 60.seconds;
     while (atomicLoad!(MemoryOrder.acq)(control.ready) == 0)
@@ -901,8 +838,7 @@ private void runSubset(AntFarm* farm, ActorAllocator allocator, ref Token token,
         enforce(MonoTime.currTime < deadline, "subset setup timed out");
     }
     ulong waves;
-    void runWave()
-    {
+    auto t = env.measure({
         atomicStore!(MemoryOrder.rel)(control.requested, ++waves);
         auto waveDeadline = MonoTime.currTime + 60.seconds;
         while (atomicLoad!(MemoryOrder.acq)(control.completed) != waves)
@@ -910,32 +846,153 @@ private void runSubset(AntFarm* farm, ActorAllocator allocator, ref Token token,
             pump();
             enforce(MonoTime.currTime < waveDeadline, "subset wave timed out");
         }
+    });
+    atomicStore!(MemoryOrder.rel)(control.stop, 1u);
+    env.drainPark(park, MonoTime.currTime + 60.seconds, "subset teardown timed out");
+    enforce(atomicLoad!(MemoryOrder.acq)(control.completed) == env.warmups + t.rounds,
+        "subset joined-wave count mismatch");
+    writefln("mode=%s actors=%s selected=%s percent=%s consumers=%s batch=%s warmups=%s allocator=%s hugePages=%s cpus=%s setup=excluded teardown=excluded",
+        env.mode, env.count, selected, kind == SubsetKind.selected ? percent : 100,
+        env.consumers, env.batch, env.warmups, env.allocatorName, env.farm.usedLargePages, env.cpus);
+    writefln("rounds=%s elapsed_s=%.6f waves/s=%.6f Mselected_callbacks/s=%.6f ns/wave=%.2f verified_waves=%s",
+        t.rounds, t.elapsed, t.rounds / t.elapsed, cast(double) selected * t.rounds / t.elapsed / 1e6,
+        t.elapsed * 1e9 / t.rounds, waves);
+}
+
+private void runPublic(ref ChurnEnv env, bool inboxMode, bool waveMode, uint publicHint)
+{
+    auto runtime = ActorRuntime.create(env.farm, env.count, env.allocator);
+    enforce(runtime !is null, "actor runtime allocation failed");
+    scope(exit) runtime.destroy();
+    auto owners = new ActorOwner!State[env.count];
+    auto handles = new ActorHandle!State[env.count];
+    auto nodes = inboxMode ? new ActorInboxNode[env.count] : null;
+    foreach (ref node; nodes) node.initialize();
+
+    ActorWave wave;
+    ulong cycle;
+    long createTicks, dispatchTicks, retireTicks;
+
+    size_t flushPublic(size_t maximum)
+    {
+        return publicHint == publicHintDefault
+            ? runtime.flush(*env.token, maximum)
+            : runtime.flush(*env.token, maximum, publicHint);
     }
-    foreach (_; 0 .. warmups) runWave();
+
+    void runCycle(bool measured)
+    {
+        ++cycle;
+        immutable start = MonoTime.currTime;
+        immutable deadline = start + 60.seconds;
+        foreach (i; 0 .. env.count)
+        {
+            owners[i] = inboxMode
+                ? runtime.createActor!(State, inboxActivate)(State(&env.completions[i], cycle))
+                : runtime.createActor!(State, activate)(State(&env.completions[i], cycle));
+            enforce(owners[i].valid, "actor creation failed");
+            handles[i] = owners[i].handle;
+        }
+        immutable created = MonoTime.currTime;
+        if (waveMode)
+        {
+            wave.begin(env.farm);
+            size_t published;
+            while (published < env.count)
+            {
+                immutable limit = env.count - published < env.batch
+                    ? env.count : published + env.batch;
+                published += publicHint == publicHintDefault
+                    ? wave.publish!operate(handles[published .. limit], *env.token)
+                    : wave.publish!operate(handles[published .. limit], *env.token, publicHint);
+                enforce(!wave.handle.failed, "wave publication failed");
+                env.consume();
+                enforce(MonoTime.currTime < deadline, "wave publication timed out");
+            }
+            auto completion = wave.seal();
+            while (!completion.finished)
+            {
+                env.consume();
+                enforce(MonoTime.currTime < deadline, "wave completion timed out");
+            }
+            enforce(!completion.failed, "wave execution failed");
+        }
+        else
+        {
+            foreach (i, handle; handles)
+                if (inboxMode)
+                    enforce(handle.send(&nodes[i]) == ActorSendResult.queued, "send failed");
+                else
+                    enforce(handle.wake() == ActorWakeResult.queued, "wake failed");
+            size_t published;
+            while (published < env.count)
+            {
+                published += flushPublic(env.batch);
+                env.consume();
+                enforce(MonoTime.currTime < deadline, "actor publication timed out");
+            }
+            foreach (ref completion; env.completions)
+                while (atomicLoad!(MemoryOrder.acq)(completion.stamp) != cycle)
+                {
+                    env.consume();
+                    enforce(MonoTime.currTime < deadline, "actor completion timed out");
+                }
+        }
+        foreach (ref node; nodes)
+            while (!node.available)
+            {
+                env.consume();
+                enforce(MonoTime.currTime < deadline, "inbox completion timed out");
+            }
+        immutable dispatched = MonoTime.currTime;
+        foreach (ref owner; owners)
+            enforce(owner.requestRetire() == ActorRetireResult.requested,
+                "actor retirement failed");
+        foreach (i, ref owner; owners)
+        {
+            ActorReclaimResult result;
+            while ((result = owner.reclaim()) == ActorReclaimResult.busy)
+            {
+                flushPublic(env.batch);
+                env.consume();
+                enforce(MonoTime.currTime < deadline, "actor reclamation timed out");
+            }
+            enforce(result == ActorReclaimResult.reclaimed && !owner.valid,
+                "actor reclamation failed");
+            enforce(atomicLoad!(MemoryOrder.acq)(env.completions[i].stamp) == cycle
+                    && env.completions[i].calls == cycle,
+                "callback count or generation mismatch");
+        }
+        enforce(runtime.live == 0 && runtime.ready == 0 && runtime.staleActivations == 0,
+            "cycle left live, queued, or stale actors");
+        immutable retired = MonoTime.currTime;
+        if (measured)
+        {
+            createTicks += created.ticks - start.ticks;
+            dispatchTicks += dispatched.ticks - created.ticks;
+            retireTicks += retired.ticks - dispatched.ticks;
+        }
+    }
+
+    foreach (_; 0 .. env.warmups) runCycle(false);
     immutable start = MonoTime.currTime;
     ulong rounds;
     double elapsed;
     do
     {
-        runWave();
+        runCycle(true);
         ++rounds;
         elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
-    atomicStore!(MemoryOrder.rel)(control.stop, 1u);
-    deadline = MonoTime.currTime + 60.seconds;
-    while (park.live)
-    {
-        pump();
-        enforce(MonoTime.currTime < deadline, "subset teardown timed out");
-    }
-    enforce(atomicLoad!(MemoryOrder.acq)(control.completed) == warmups + rounds,
-        "subset joined-wave count mismatch");
-    writefln("mode=%s actors=%s selected=%s percent=%s consumers=%s batch=%s warmups=%s allocator=%s hugePages=%s cpus=%s setup=excluded teardown=excluded",
-        mode, count, selected, kind == SubsetKind.selected ? percent : 100,
-        consumers, batch, warmups, allocatorName, farm.usedLargePages, cpus);
-    writefln("rounds=%s elapsed_s=%.6f waves/s=%.6f Mselected_callbacks/s=%.6f ns/wave=%.2f verified_waves=%s",
-        rounds, elapsed, rounds / elapsed, cast(double) selected * rounds / elapsed / 1e6,
-        elapsed * 1e9 / rounds, waves);
+    } while (elapsed < env.duration);
+    immutable actorCycles = cast(double) env.count * rounds;
+    writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s",
+        env.mode, env.count, env.consumers, env.batch, env.warmups, State.sizeof, State.alignof,
+        env.allocatorName, env.farm.usedLargePages, env.cpus);
+    writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f cycles/s=%.2f",
+        rounds, elapsed, actorCycles / elapsed / 1e6, elapsed * 1e9 / actorCycles, rounds / elapsed);
+    writefln("create_s=%.6f dispatch_s=%.6f retire_reclaim_verify_s=%.6f verified_actor_cycles=%s",
+        elapsedSeconds(createTicks), elapsedSeconds(dispatchTicks),
+        elapsedSeconds(retireTicks), cycle * env.count);
 }
 
 private class Consumer
@@ -980,49 +1037,20 @@ private class Consumer
     }
 }
 
-// Root pump under the configured cost-hint policy: "auto" (the default)
-// passes no hint so the runtime derives one per table from its entry count
-// and the live consumer count; an explicit 0..MAX_AVG_COST keeps its literal
-// writeTracked meaning, so a fixed hint names a different chunk on runtimes
-// with different MAX_CHUNK (class k is chunk 32 >> k before MAX_CHUNK rose to
-// 128 and 128 >> k after). The sentinel is local so
-// this source also builds against pre-derivation runtimes; it is never
-// passed to pump.
 private enum uint rootHintAuto = uint.max;
-
-// Public flush/wave work-cost class. Unset keeps the runtime default
-// (ActorRuntime.flush / ActorWave.publish, chunk 8); a value pins
-// MAX_CHUNK >> class. Option-screen hook so one binary can compare the
-// default against an explicit class such as chunk 32 (class 2 at MAX_CHUNK
-// 128, class 0 before MAX_CHUNK rose to 128).
 private enum uint publicHintDefault = uint.max;
-
-private uint publicHintFromEnv()
-{
-    import core.stdc.stdlib : getenv, strtoul;
-    auto flag = getenv("ANTFARM_PUBLIC_HINT");
-    if (flag is null) return publicHintDefault;
-    char* end;
-    immutable value = strtoul(flag, &end, 10);
-    enforce(*end == 0 && value <= MAX_AVG_COST,
-        "ANTFARM_PUBLIC_HINT must be 0..MAX_AVG_COST");
-    return cast(uint) value;
-}
-
-// Child-wave work-cost class. Unset keeps the private-actor default (chunk
-// 32); a value pins MAX_CHUNK >> class. Option-screen hook for the per-wave
-// child cost hint on start/startFinal/startSubset.
 private uint g_childHint = avgCostForChunk(32);
 
-private uint childHintFromEnv()
+private uint hintFromEnv(string envName, uint fallback)
 {
     import core.stdc.stdlib : getenv, strtoul;
-    auto flag = getenv("ANTFARM_CHILD_HINT");
-    if (flag is null) return g_childHint;
+    import std.string : toStringz;
+    auto flag = getenv(toStringz(envName));
+    if (flag is null) return fallback;
     char* end;
     immutable value = strtoul(flag, &end, 10);
     enforce(*end == 0 && value <= MAX_AVG_COST,
-        "ANTFARM_CHILD_HINT must be 0..MAX_AVG_COST");
+        envName ~ " must be 0..MAX_AVG_COST");
     return cast(uint) value;
 }
 
@@ -1032,17 +1060,8 @@ size_t pumpRoot(Park)(Park park, ref Token token, size_t batchLimit, uint hint)
         : park.pump(token, batchLimit, hint);
 }
 
-// Effective class a runtime publishes for a default-hint root table of
-// `count` entries at `consumers` live consumers. Derivation runtimes expose
-// rootCostHintFor; pre-derivation runtimes publish class 0 unconditionally.
-// The benchmark always creates its Farm with the default small-table
-// threshold.
 private uint autoRootHint(size_t count, uint consumers)
 {
-    // Derivation runtimes expose rootCostHintFor in antfarm; the selective
-    // top-level import would not build against pre-derivation runtimes, so
-    // probe and import it locally. Pre-derivation runtimes publish class 0
-    // unconditionally.
     static if (__traits(compiles, { import antfarm : rootCostHintFor; }))
     {
         import antfarm : rootCostHintFor;
@@ -1064,8 +1083,6 @@ void main(string[] args)
     enforce(args.length >= 2 && args.length <= 13
             && (args[1] == "private-tracked" || args[1] == "tree-cont" || args[1] == "tree-slab" || args[1] == "tree-wait-slab" || args[1] == "tree-cont-slab" || args[1] == "tree-refill" || args[1] == "tree-refill-slab" || args[1] == "tree-cancel" || args[1] == "tree-pipelined" || args[1] == "subset" || args[1] == "subset-whole" || args[1] == "subset-whole-unreserved" || args[1] == "dtor" || args[1] == "inbox" || args[1] == "actor" || args[1] == "wave" || args[1] == "private" || args[1] == "private-remote" || args[1] == "private-slab" || args[1] == "private-remote-slab" || args[1] == "tree" || args[1] == "tree-wait"),
         "usage: actor_churn actor|inbox|wave|private|private-remote|private-slab|private-remote-slab|private-tracked|tree|tree-wait|tree-cont|tree-slab|tree-wait-slab|tree-cont-slab|tree-refill|tree-refill-slab|tree-cancel|tree-pipelined|dtor|subset|subset-whole|subset-whole-unreserved [actors=4096] [seconds=3] [consumers=0] [batch=256] [warmups=5] [crt|mimalloc|mimalloc64|mimalloc-count] [controller-cpu,consumer-cpus (parseCpuList: 0,1-7 or g:lp; ordered)|-] [small|bulk] [quota-words=16384] [subset-percent=100] [root-hint=auto|0..7]");
-    // Tree modes with their own run function, including the slab and refill
-    // variants.
     immutable foldTreeMode = args[1] == "tree-cont" || args[1] == "tree-pipelined"
         || args[1] == "tree-cancel" || args[1] == "tree-slab" || args[1] == "tree-wait-slab"
         || args[1] == "tree-cont-slab" || args[1] == "tree-refill" || args[1] == "tree-refill-slab";
@@ -1080,14 +1097,9 @@ void main(string[] args)
     immutable remoteMode = args[1] == "private-remote";
     immutable dtorMode = args[1] == "dtor";
     immutable privateMode = args[1] == "private" || remoteMode || dtorMode;
-    // Root-slab private modes have their own run function, like the tree
-    // family; they share the private-family argument and hint rules.
     immutable rootSlabMode = args[1] == "private-slab" || args[1] == "private-remote-slab";
     immutable treeWaitMode = args[1] == "tree-wait";
     immutable treeMode = args[1] == "tree" || treeWaitMode;
-    // Root work-cost hint policy: the trailing argument after subset-percent.
-    // "auto" (default) publishes the runtime's derived hint; 0..MAX_AVG_COST pins the
-    // literal writeTracked class (chunk MAX_CHUNK >> class).
     immutable rootHintArg = args.length > (subsetMode ? 12 : 11)
         ? args[subsetMode ? 12 : 11] : "auto";
     uint rootHint = rootHintAuto;
@@ -1096,8 +1108,8 @@ void main(string[] args)
         rootHint = to!uint(rootHintArg);
         enforce(rootHint <= MAX_AVG_COST, "root-hint must be auto or 0..MAX_AVG_COST");
     }
-    immutable publicHint = publicHintFromEnv();
-    g_childHint = childHintFromEnv();
+    immutable publicHint = hintFromEnv("ANTFARM_PUBLIC_HINT", publicHintDefault);
+    g_childHint = hintFromEnv("ANTFARM_CHILD_HINT", g_childHint);
     immutable count = args.length > 2 ? to!size_t(args[2]) : 4096;
     immutable duration = args.length > 3 ? to!double(args[3]) : 3.0;
     immutable consumers = args.length > 4 ? to!uint(args[4]) : 0;
@@ -1143,9 +1155,6 @@ void main(string[] args)
     immutable tier = tierName == "small" ? Tier.small : Tier.bulk;
     immutable quota = args.length > 10 ? to!ulong(args[10]) : 16384;
     enforce(quota > 0, "quota must be positive");
-    // ANTFARM_CHURN_HOST=1 (small tier, pinned consumers only): a FarmHost owns the
-    // Farm, the control token and the pinned spinning consumers that the
-    // hand-written block below otherwise creates.
     import core.stdc.stdlib : getenv;
     immutable hostSwitch = getenv("ANTFARM_CHURN_HOST") !is null && getenv("ANTFARM_CHURN_HOST")[0] == '1';
     immutable useHost = hostSwitch && tier == Tier.small && consumers > 0 && cpus.length == consumers + 1;
@@ -1156,12 +1165,10 @@ void main(string[] args)
     {
         FarmHostOptions hostOptions;
         hostOptions.workers = consumers;
-        hostOptions.caller = CallerPlacement.unchanged; // the controller is already pinned
+        hostOptions.caller = CallerPlacement.unchanged;
         hostOptions.idle = WorkerIdle.spin;
         hostOptions.pool = PoolOptions.init;
         hostOptions.pool.processors = cpus[1 .. $];
-        // The consumers are pinned to those CPUs, as every recorded cell is.
-        // ANTFARM_CHURN_PLACEMENT=free|group|pin chooses another placement.
         import threadpool.pin : WorkerPlacement;
         hostOptions.pool.placement = WorkerPlacement.pin;
         if (auto placement = getenv("ANTFARM_CHURN_PLACEMENT"))
@@ -1186,10 +1193,6 @@ void main(string[] args)
     enforce(farm !is null, "Farm allocation failed");
     writefln("batchLimit=%s tier=%s quota_words=%s public_hint=%s child_hint=%s", batch, tierName,
         quota, publicHint == publicHintDefault ? "default" : to!string(publicHint), g_childHint);
-    // Effective root work-cost hint for this configuration's nominal first
-    // root table (subset roots publish one entry; tree-family roots publish
-    // min(batch, parents); private-family roots publish min(batch, actors)).
-    // With consumers=0 the controller's inline view is the one subscriber.
     if (privateMode || rootSlabMode || treeMode || foldTreeMode || trackedMode || subsetMode)
     {
         immutable nominal = subsetMode ? 1
@@ -1205,30 +1208,8 @@ void main(string[] args)
     version (AntfarmMimallocV3)
         if (allocatorName != "crt") writefln("mimalloc_version=%s", mi_version());
     scope (exit) { if (host !is null) host.close(); else farm.destroy(); }
-    immutable noRuntime = privateMode || rootSlabMode || treeMode || subsetMode || foldTreeMode || trackedMode;
-    auto runtime = noRuntime ? null : ActorRuntime.create(farm, count, allocator);
-    enforce(noRuntime || runtime !is null, "actor runtime allocation failed");
-    scope (exit) if (runtime !is null) runtime.destroy();
-    auto park = privateMode && !remoteMode && !dtorMode ? PrivateRootPark!(State, privateActivate).create(farm, count, batch, allocator) : null;
-    enforce(!privateMode || remoteMode || dtorMode || park !is null, "private park allocation failed");
-    auto dtorPark = dtorMode ? PrivateRootPark!(DtorState, dtorActivate).create(farm, count, batch, allocator) : null;
-    enforce(!dtorMode || dtorPark !is null, "destructor park allocation failed");
-    scope(exit) if (dtorPark !is null) dtorPark.destroy();
-    auto remotePark = remoteMode ? PrivateRootPark!(State, privateActivate, PrivateRootReclamation.consumer).create(farm, count, batch, allocator) : null;
-    enforce(!remoteMode || remotePark !is null, "remote private park allocation failed");
-    scope(exit) if (remotePark !is null) remotePark.destroy();
-    scope (exit) if (park !is null) park.destroy();
-    immutable parents = (count - 1) / batch + 1;
-    auto trees = treeMode && !treeWaitMode ? PrivateRootPark!(TreeState!false, treeActivate!false).create(farm, parents, batch, allocator) : null;
-    auto waitingTrees = treeWaitMode ? PrivateRootPark!(TreeState!false, treeActivate!true).create(farm, parents, batch, allocator) : null;
-    enforce(!treeMode || (treeWaitMode ? waitingTrees !is null : trees !is null), "private tree park allocation failed");
-    scope (exit) if (trees !is null) trees.destroy();
-    scope (exit) if (waitingTrees !is null) waitingTrees.destroy();
-    auto owners = new ActorOwner!State[count];
-    auto handles = new ActorHandle!State[count];
+
     auto completions = new Completion[count];
-    auto nodes = inboxMode ? new ActorInboxNode[count] : null;
-    foreach (ref node; nodes) node.initialize();
     Token ownToken;
     if (!useHost)
     {
@@ -1265,230 +1246,25 @@ void main(string[] args)
                 : "consumer CPU " ~ jobs[i].cpu.to!string ~ " pin failed: " ~ jobs[i].pin.to!string);
     }
 
-    if (subsetMode)
-    {
-        runSubset(farm, allocator, token, view, args[1], count, duration, consumers,
-            batch, warmups, allocatorName, cpus, percent, rootHint);
-        return;
-    }
+    auto env = ChurnEnv(farm, allocator, &token, &view, args[1], completions, count,
+        duration, consumers, batch, warmups, allocatorName, cpus, rootHint);
 
-    if (trackedMode)
-    {
-        runTracked(farm, allocator, token, view, args[1], completions, duration,
-            consumers, batch, warmups, allocatorName, cpus, rootHint);
-        return;
-    }
-
-    if (rootSlabMode)
-    {
-        if (args[1] == "private-remote-slab")
-            runPrivateRoots!(PrivateRootReclamation.consumer)(farm, allocator, token, view, args[1],
-                completions, duration, consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else
-            runPrivateRoots!(PrivateRootReclamation.emitter)(farm, allocator, token, view, args[1],
-                completions, duration, consumers, batch, warmups, allocatorName, cpus, rootHint);
-        return;
-    }
-
-    if (foldTreeMode)
-    {
-        if (args[1] == "tree-cancel")
-            runCancelTree(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else if (args[1] == "tree-slab")
-            runTree!(false, true)(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else if (args[1] == "tree-wait-slab")
-            runTree!(true, true)(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else if (args[1] == "tree-cont-slab")
-            runFoldTree!(true, true)(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else if (args[1] == "tree-refill")
-            runRefill!false(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else if (args[1] == "tree-refill-slab")
-            runRefill!true(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else if (args[1] == "tree-cont")
-            runFoldTree!true(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        else
-            runFoldTree!false(farm, allocator, token, view, args[1], completions, duration,
-                consumers, batch, warmups, allocatorName, cpus, rootHint);
-        return;
-    }
-
-    ActorWave wave;
-    ulong cycle;
-    long createTicks, dispatchTicks, retireTicks;
-    void consume()
-    {
-        if (consumers == 0)
-            while (view.consumeNext()) {}
-        else
-            pause();
-    }
-
-    size_t flushPublic(ActorRuntime* runtime, ref Token token, size_t maximum)
-    {
-        return publicHint == publicHintDefault
-            ? runtime.flush(token, maximum)
-            : runtime.flush(token, maximum, publicHint);
-    }
-
-    void runCycle(bool measured)
-    {
-        ++cycle;
-        immutable start = MonoTime.currTime;
-        immutable deadline = start + 60.seconds;
-        if (privateMode || treeMode)
-        {
-            if (dtorMode)
-                foreach (i; 0 .. count)
-                    enforce(dtorPark.spawn(DtorState(&completions[i], cycle)) == PrivateSpawnResult.spawned,
-                        "destructor creation failed");
-            else if (privateMode)
-                foreach (i; 0 .. count)
-                    enforce(remoteMode ? remotePark.spawn(State(&completions[i], cycle)) == PrivateSpawnResult.spawned
-                        : park.spawn(State(&completions[i], cycle)) == PrivateSpawnResult.spawned, "private creation failed");
-            else
-                foreach (i; 0 .. parents)
-                {
-                    immutable offset = i * batch;
-                    immutable children = count - offset < batch ? count - offset : batch;
-                    auto initial = TreeState!false(completions.ptr + offset, children, cycle, null);
-                    enforce((treeWaitMode ? waitingTrees.spawn(initial) : trees.spawn(initial)) == PrivateSpawnResult.spawned,
-                        "private parent creation failed");
-                }
-            while (privateMode ? (dtorMode ? dtorPark.live != 0 : remoteMode ? remotePark.live != 0 : park.live != 0) : (treeWaitMode ? waitingTrees.live != 0 : trees.live != 0))
-            {
-                if (privateMode) { if (dtorMode) pumpRoot(dtorPark, token, batch, rootHint); else if (remoteMode) pumpRoot(remotePark, token, batch, rootHint); else pumpRoot(park, token, batch, rootHint); }
-                else if (treeWaitMode) pumpRoot(waitingTrees, token, batch, rootHint);
-                else pumpRoot(trees, token, batch, rootHint);
-                consume();
-                enforce(MonoTime.currTime < deadline, "private lifecycle timed out");
-            }
-            foreach (ref completion; completions)
-                enforce(atomicLoad!(MemoryOrder.acq)(completion.stamp) == cycle
-                    && completion.calls == cycle, "private count mismatch");
-            return;
-        }
-        foreach (i; 0 .. count)
-        {
-            owners[i] = inboxMode
-                ? runtime.createActor!(State, inboxActivate)(State(&completions[i], cycle))
-                : runtime.createActor!(State, activate)(State(&completions[i], cycle));
-            enforce(owners[i].valid, "actor creation failed");
-            handles[i] = owners[i].handle;
-        }
-        immutable created = MonoTime.currTime;
-        if (waveMode)
-        {
-            wave.begin(farm);
-            size_t published;
-            while (published < count)
-            {
-                immutable limit = count - published < batch
-                    ? count : published + batch;
-                published += publicHint == publicHintDefault
-                    ? wave.publish!operate(handles[published .. limit], token)
-                    : wave.publish!operate(handles[published .. limit], token, publicHint);
-                enforce(!wave.handle.failed, "wave publication failed");
-                consume();
-                enforce(MonoTime.currTime < deadline, "wave publication timed out");
-            }
-            auto completion = wave.seal();
-            while (!completion.finished)
-            {
-                consume();
-                enforce(MonoTime.currTime < deadline, "wave completion timed out");
-            }
-            enforce(!completion.failed, "wave execution failed");
-        }
-        else
-        {
-            foreach (i, handle; handles)
-                if (inboxMode)
-                    enforce(handle.send(&nodes[i]) == ActorSendResult.queued, "send failed");
-                else
-                    enforce(handle.wake() == ActorWakeResult.queued, "wake failed");
-            size_t published;
-            while (published < count)
-            {
-                published += flushPublic(runtime, token, batch);
-                consume();
-                enforce(MonoTime.currTime < deadline, "actor publication timed out");
-            }
-            foreach (ref completion; completions)
-                while (atomicLoad!(MemoryOrder.acq)(completion.stamp) != cycle)
-                {
-                    consume();
-                    enforce(MonoTime.currTime < deadline, "actor completion timed out");
-                }
-        }
-        foreach (ref node; nodes)
-            while (!node.available)
-            {
-                consume();
-                enforce(MonoTime.currTime < deadline, "inbox completion timed out");
-            }
-        immutable dispatched = MonoTime.currTime;
-        foreach (ref owner; owners)
-            enforce(owner.requestRetire() == ActorRetireResult.requested,
-                "actor retirement failed");
-        foreach (i, ref owner; owners)
-        {
-            ActorReclaimResult result;
-            while ((result = owner.reclaim()) == ActorReclaimResult.busy)
-            {
-                flushPublic(runtime, token, batch);
-                consume();
-                enforce(MonoTime.currTime < deadline, "actor reclamation timed out");
-            }
-            enforce(result == ActorReclaimResult.reclaimed && !owner.valid,
-                "actor reclamation failed");
-            enforce(atomicLoad!(MemoryOrder.acq)(completions[i].stamp) == cycle
-                    && completions[i].calls == cycle,
-                "callback count or generation mismatch");
-        }
-        enforce(runtime.live == 0 && runtime.ready == 0
-                && runtime.staleActivations == 0,
-            "cycle left live, queued, or stale actors");
-        immutable retired = MonoTime.currTime;
-        if (measured)
-        {
-            createTicks += created.ticks - start.ticks;
-            dispatchTicks += dispatched.ticks - created.ticks;
-            retireTicks += retired.ticks - dispatched.ticks;
-        }
-    }
-
-    foreach (_; 0 .. warmups) runCycle(false);
-    immutable start = MonoTime.currTime;
-    ulong rounds;
-    double elapsed;
-    do
-    {
-        runCycle(true);
-        ++rounds;
-        elapsed = elapsedSeconds(MonoTime.currTime.ticks - start.ticks);
-    } while (elapsed < duration);
-    immutable actorCycles = cast(double) count * rounds;
-    writefln("mode=%s actors=%s consumers=%s batch=%s warmups=%s state=%s stateAlign=%s allocator=%s ringMiB=8 hugePages=%s cpus=%s",
-        args[1], count, consumers, batch, warmups, State.sizeof, State.alignof,
-        allocatorName, farm.usedLargePages, cpus);
-    writefln("rounds=%s elapsed_s=%.6f Mactor_cycles/s=%.6f ns/actor_cycle=%.2f cycles/s=%.2f",
-        rounds, elapsed, actorCycles / elapsed / 1e6,
-        elapsed * 1e9 / actorCycles, rounds / elapsed);
-    if (privateMode || treeMode)
-    {
-        writefln("verified_actor_cycles=%s extra_parents_per_cycle=%s retirement=%s phases=overlap",
-            cycle * count, treeMode ? parents : 0,
-            treeMode ? "children_consumer_free" : remoteMode ? "consumer_free" : "emitter_free");
-        return;
-    }
-    writefln("create_s=%.6f dispatch_s=%.6f retire_reclaim_verify_s=%.6f verified_actor_cycles=%s",
-        elapsedSeconds(createTicks), elapsedSeconds(dispatchTicks),
-        elapsedSeconds(retireTicks), cycle * count);
+    if (subsetMode) { runSubset(env, percent); return; }
+    if (trackedMode) { runTracked(env); return; }
+    if (args[1] == "private-remote-slab") { runPrivateRoots!(PrivateRootReclamation.consumer, true)(env); return; }
+    if (args[1] == "private-slab") { runPrivateRoots!(PrivateRootReclamation.emitter, true)(env); return; }
+    if (dtorMode) { runPrivateRoots!(PrivateRootReclamation.emitter, false, true)(env); return; }
+    if (remoteMode) { runPrivateRoots!(PrivateRootReclamation.consumer, false)(env); return; }
+    if (args[1] == "private") { runPrivateRoots!(PrivateRootReclamation.emitter, false)(env); return; }
+    if (args[1] == "tree") { runTree!(false, false)(env); return; }
+    if (treeWaitMode) { runTree!(true, false)(env); return; }
+    if (args[1] == "tree-slab") { runTree!(false, true)(env); return; }
+    if (args[1] == "tree-wait-slab") { runTree!(true, true)(env); return; }
+    if (args[1] == "tree-cancel") { runCancelTree(env); return; }
+    if (args[1] == "tree-cont-slab") { runFoldTree!(true, true)(env); return; }
+    if (args[1] == "tree-refill") { runRefill!false(env); return; }
+    if (args[1] == "tree-refill-slab") { runRefill!true(env); return; }
+    if (args[1] == "tree-cont") { runFoldTree!true(env); return; }
+    if (args[1] == "tree-pipelined") { runFoldTree!false(env); return; }
+    runPublic(env, inboxMode, waveMode, publicHint);
 }

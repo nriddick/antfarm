@@ -35,6 +35,7 @@ module ant_fibers.benchmark_mt;
 
 import antfarm;
 import ant_fibers;
+import ant_fibers_bench_common : burstDomainOptions, computeQuotaSmall, orderedWorkers;
 import core.atomic;
 import core.thread : Thread;
 import core.time : Duration, MonoTime;
@@ -59,24 +60,6 @@ void report(string label, size_t count, Duration elapsed, bool measurable = true
                  label, count, seconds, count / seconds);
 }
 
-/// The first `count` eligible logical processors in placement order: one
-/// physical group at a time, its cores (faster classes first) before its SMT
-/// siblings. More workers than processors is an error: the pool pins.
-ProcessorId[] pickWorkers(const TopologySnapshot topology, size_t count)
-{
-    import std.algorithm.sorting : sort;
-    auto processors = topology.processors.dup;
-    sort!((a, b) => a.llcIndex != b.llcIndex ? a.llcIndex < b.llcIndex
-        : a.smtSibling != b.smtSibling ? !a.smtSibling
-        : a.efficiencyClass != b.efficiencyClass ? a.efficiencyClass > b.efficiencyClass
-        : (a.group != b.group ? a.group < b.group : a.lpIndex < b.lpIndex))(processors);
-    ProcessorId[] order;
-    foreach (ref p; processors)
-        if (topology.isEligible(p)) order ~= ProcessorId.of(p);
-    enforce(count <= order.length, "benchmark_mt: more workers than eligible processors");
-    return order[0 .. count];
-}
-
 void main(string[] args)
 {
     immutable taskCount = args.length > 1 ? args[1].to!size_t : 100_000;
@@ -99,7 +82,7 @@ void main(string[] args)
     options.pool.placement = WorkerPlacement.pin; // pinned workers, as recorded
     if (workers != 0)
     {
-        options.pool.processors = pickWorkers(CacheAwarePool.topology(), workers);
+        options.pool.processors = orderedWorkers(workers);
         options.pool.skipSmtSiblings = false;
         options.workers = cast(uint) workers;
     }
@@ -111,21 +94,16 @@ void main(string[] args)
     import std.process : environment;
     immutable ln = environment.get("ANT_FIBERS_RING_WORDS", "4194304").to!ulong;
     enum k = 8;
-    immutable segCap = ln / k;
     immutable planned = GroupHost.resolve(options).workers.length;
-    immutable slots = planned + 1;
-    immutable quotaHeadroom = (k - 1) * segCap / slots;
     options.farm.ringMiB = ringMiBFromUlongs(ln);
     options.farm.k = k;
-    options.farm.quotaSmall = quotaHeadroom > 16_384 ? 16_384 : quotaHeadroom;
+    options.farm.quotaSmall = computeQuotaSmall(ln, k, planned + 1);
 
     // A burst holds every task's lifecycle reservation (4 records) until the
     // Director retires it, so the record ring must cover the whole burst
     // (the default, 16384 records, admits 4096 concurrent tasks). Sized at
     // construction, outside every timed region.
-    FiberDomainOptions domainOptions;
-    domainOptions.recordRetention = 4 * taskCount + 4;
-    auto domain = new FiberDomain(domainOptions);
+    auto domain = new FiberDomain(burstDomainOptions(taskCount));
     auto fibers = new FiberGroups(domain);
     options.attachments = [fibers.attachment];
     auto host = new GroupHost(options);

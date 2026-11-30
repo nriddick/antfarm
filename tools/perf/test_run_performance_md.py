@@ -12,7 +12,6 @@ TemporaryDirectory.
 import argparse
 import contextlib
 import json
-import importlib.util
 import io
 import os
 import pathlib
@@ -35,11 +34,13 @@ def _pid_alive(pid):
         return False
     return stat.rsplit(")", 1)[1].split()[0] not in ("Z", "X")
 
+
 HERE = pathlib.Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("run_performance_md",
-                                              HERE / "run_performance_md.py")
-rpm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(rpm)
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from _test_helpers import load_perf_module  # noqa: E402
+
+rpm = load_perf_module("run_performance_md")
 
 
 # Real rows use a banner, a header and a fixed-width numeric row. The banner
@@ -886,9 +887,7 @@ class ManifestTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "linux", "requires Linux process groups and /proc")
 class ResistantDescendantTests(unittest.TestCase):
     def test_both_drivers_kill_descendant_after_leader_exits(self):
-        spec = importlib.util.spec_from_file_location("offccd_cleanup", HERE / "offccd_sweep.py")
-        offccd = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(offccd)
+        offccd = load_perf_module("offccd_cleanup", "offccd_sweep.py")
         import subprocess
         for driver in (rpm, offccd):
             for exit_first in (False, True):

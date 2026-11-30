@@ -26,6 +26,7 @@ module benchmark_vs_druntime;
 
 import antfarm;
 import ant_fibers;
+import ant_fibers_bench_common : burstDomainOptions, firstEligibleGroup, makeGroupHostOptions, pickGroupLps;
 import core.atomic;
 import core.memory : GC;
 import core.thread : Fiber, Thread;
@@ -74,31 +75,6 @@ struct Topo
     uint avgCost = avgCostForChunk(32);
 }
 
-/// Up to `workers` (0 = all) eligible CPUs of ONE LLC group, the group of the
-/// first eligible CPU. The host binds its single Farm to one group, so on
-/// multi-LLC hosts these runs are capped to that group's CPUs.
-ProcessorId[] pickLps(bool skipSmt, size_t workers)
-{
-    auto snap = CacheAwarePool.topology();
-    ProcessorId[] lps;
-    foreach (id; snap.eligibleProcessorsInLlc(firstEligibleGroup()))
-    {
-        if (skipSmt && snap.byId(id).smtSibling) continue;
-        lps ~= id;
-        if (workers != 0 && lps.length == workers) break;
-    }
-    return lps;
-}
-
-/// The LLC group of the first eligible CPU: the one group these runs use.
-ushort firstEligibleGroup()
-{
-    auto snap = CacheAwarePool.topology();
-    foreach (ref lp; snap.processors)
-        if (snap.isEligible(lp)) return lp.llcIndex;
-    throw new Exception("no eligible logical processors");
-}
-
 void waitUntil(bool delegate() done, string what)
 {
     immutable deadline = MonoTime.currTime + 30.seconds;
@@ -110,40 +86,16 @@ void waitUntil(bool delegate() done, string what)
     }
 }
 
-/// Lifecycle records for a burst of `n` tasks held until the Director retires.
-FiberDomainOptions burstDomainOptions(size_t n)
-{
-    FiberDomainOptions options;
-    options.recordRetention = 4 * n + 4;
-    return options;
-}
-
 /// One `GroupHost` on one LLC group with `lps.length` pinned workers and a
 /// `FiberGroups` lane. Returns warm fiber drain /s and payload drain /s.
 Rate[2] runMtTopo(size_t n, Topo topo, ProcessorId[] lps)
 {
-    enum ln = 1 << 22;
-    enum k = 8;
-    enum segCap = ln / k;
-    immutable slots = cast(uint)(lps.length + 1); // workers + control payload producer
-    immutable quotaHeadroom = (k - 1) * segCap / slots;
-    immutable quotaSmall = quotaHeadroom > 16_384 ? 16_384 : quotaHeadroom;
     immutable group = CacheAwarePool.topology().byId(lps[0]).llcIndex;
 
     auto domain = new FiberDomain(burstDomainOptions(n));
     auto fibers = new FiberGroups(domain, topo.flushBatch, topo.avgCost);
-    GroupHostOptions options;
-    options.workers = cast(uint) lps.length;
-    options.groups = HostGroups.only(group);
-    options.pool.processors = lps;
-    options.pool.skipSmtSiblings = topo.skipSmt;
-    options.pool.placement = WorkerPlacement.pin; // pinned workers, as recorded
-    options.caller = CallerPlacement.unchanged; // the control thread stays unpinned
-    options.idleTimeout = Duration.max;         // park until woken, as before
-    options.farm.ringMiB = ringMiBFromUlongs(ln);
-    options.farm.k = k;
-    options.farm.quotaSmall = quotaSmall;
-    options.attachments = [fibers.attachment];
+    auto options = makeGroupHostOptions(lps, fibers.attachment,
+        1UL << 22, 8, 0, WorkerIdle.park, Duration.max, topo.skipSmt);
     auto host = new GroupHost(options);
     scope (exit) host.close();
     scope (exit) domain.beginShutdown();
@@ -400,7 +352,7 @@ void main(string[] args)
     bestPayload.perSec = -1;
     foreach (topo; topos)
     {
-        auto lps = pickLps(topo.skipSmt, topo.workers);
+        auto lps = pickGroupLps(topo.skipSmt, topo.workers);
         if (lps.length == 0) continue;
         topo.workers = lps.length;
         writefln("  running %s  lps=%s  flush=%s avgCost=%s",

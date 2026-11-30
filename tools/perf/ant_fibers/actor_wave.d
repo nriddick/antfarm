@@ -30,6 +30,7 @@ module actor_wave;
 import antfarm;
 import antfarm.actors;
 import ant_fibers;
+import ant_fibers_bench_common : makeGroupHostOptions, pickGroupLps;
 import core.atomic : MemoryOrder, atomicFetchAdd, atomicLoad, atomicStore;
 import core.lifetime : move;
 import core.time : MonoTime, minutes;
@@ -297,35 +298,6 @@ private final class TwoFiberRun
     }
 }
 
-/// Eligible CPUs of one LLC group (that of the first eligible CPU), physical
-/// cores first, then SMT siblings. The host binds its single Farm to that
-/// group.
-private ProcessorId[] pickWorkerLps(size_t maximum, bool includeSmt)
-{
-    auto topology = CacheAwarePool.topology();
-    ProcessorId[] result;
-    immutable passes = includeSmt ? 2 : 1;
-    foreach (pass; 0 .. passes)
-    {
-        foreach (id; topology.eligibleProcessorsInLlc(firstEligibleGroup()))
-        {
-            if (topology.byId(id).smtSibling != (pass == 1)) continue;
-            result ~= id;
-            if (maximum != 0 && result.length == maximum)
-                return result;
-        }
-    }
-    return result;
-}
-
-private ushort firstEligibleGroup()
-{
-    auto topology = CacheAwarePool.topology();
-    foreach (ref processor; topology.processors)
-        if (topology.isEligible(processor)) return processor.llcIndex;
-    throw new Exception("no eligible logical processors");
-}
-
 private size_t countSmtWorkers(scope const(ProcessorId)[] workerLps)
 {
     auto topology = CacheAwarePool.topology();
@@ -430,35 +402,15 @@ private SweepResult runBenchmark(BenchmarkConfig config,
             && ringBytes >= segmentCount * ulong.sizeof,
         "Farm ring MiB must produce a power-of-two ring");
     immutable ringLength = ringBytes / ulong.sizeof;
-    immutable segmentCapacity = ringLength / segmentCount;
-    immutable producerSlots = workerLps.length + 2;
-    immutable quotaHeadroom = (segmentCount - 1) * segmentCapacity
-        / producerSlots;
-    immutable quotaSmall = quotaHeadroom > 16_384
-        ? 16_384 : quotaHeadroom;
 
     // The host's Farm: `workerLps.length` worker consumers, and small
     // producers for every worker's flush token, the control thread, plus one
-    // extra so both wave producers of the two-Fiber run fit (the former
-    // `producerSlots`).
+    // extra so both wave producers of the two-Fiber run fit.
     immutable group = CacheAwarePool.topology().byId(workerLps[0]).llcIndex;
     auto domain = new FiberDomain;
     auto fibers = new FiberGroups(domain, 32, avgCostForChunk(8));
-    GroupHostOptions options;
-    options.workers = cast(uint) workerLps.length;
-    options.groups = HostGroups.only(group);
-    options.pool.processors = workerLps;
-    options.pool.skipSmtSiblings = false; // `--smt` selected the siblings already
-    options.pool.placement = WorkerPlacement.pin; // pinned workers, as recorded
-    options.caller = CallerPlacement.unchanged; // the control thread stays unpinned
-    // Keep workers polling for this throughput characterization. Parking and
-    // wake policy are a separate effect that would dominate short waves.
-    options.idle = WorkerIdle.spin;
-    options.farm.ringMiB = ringMiBFromUlongs(ringLength);
-    options.farm.k = segmentCount;
-    options.farm.quotaSmall = quotaSmall;
-    options.farm.extraSmallProducers = 1;
-    options.attachments = [fibers.attachment];
+    auto options = makeGroupHostOptions(workerLps, fibers.attachment,
+        ringLength, segmentCount, 1, WorkerIdle.spin);
     auto host = new GroupHost(options);
     scope (exit) host.close();
     scope (exit) domain.beginShutdown();
@@ -619,7 +571,7 @@ void main(string[] args)
     enforce(config.actorsPerSet <= size_t.max / 2,
         "actor count overflows runtime capacity");
 
-    auto availableWorkerLps = pickWorkerLps(maximumWorkers, includeSmt);
+    auto availableWorkerLps = pickGroupLps(!includeSmt, maximumWorkers);
     enforce(availableWorkerLps.length != 0,
         includeSmt ? "no logical processors available"
                    : "no non-SMT logical processors available");

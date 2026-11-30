@@ -6,7 +6,6 @@ Driver output is synthetic; nothing is built or timed.
 """
 import contextlib
 import hashlib
-import importlib.util
 import io
 import pathlib
 import sys
@@ -16,9 +15,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location('offccd_sweep', HERE / 'offccd_sweep.py')
-sweep = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(sweep)
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from _test_helpers import load_perf_module  # noqa: E402
+
+sweep = load_perf_module('offccd_sweep')
 
 TOPO = dict(grouping_source='l3', os_scope=dict(source='processLaunch', allowed='0-31'),
             eligible_llc_count=2, llc_count=2, single_llc=False, home_llc=0, remote_llc=1,

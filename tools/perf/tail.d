@@ -12,6 +12,7 @@
 module tail;
 
 import antfarm;
+import perf_common : Quantiles, fmtNs, medianBy, nowTicks, parseUint, parseUlong, quantilesOf, ticksToNs;
 import placement;
 import threadpool.topology : discover, ProcessorId;
 import core.atomic;
@@ -19,16 +20,7 @@ import core.memory : GC;
 import core.thread;
 import core.time;
 import core.stdc.stdio;
-import core.stdc.stdlib : malloc, free, abort, atoi, strtoull;
-
-version (Windows)
-{
-    import core.sys.windows.winbase : GetSystemInfo, SYSTEM_INFO;
-}
-else version (Posix)
-{
-    import core.sys.posix.unistd : sysconf, _SC_NPROCESSORS_ONLN;
-}
+import core.stdc.stdlib : malloc, free;
 
 enum Scene : int { idle, mid, burst, near }
 
@@ -49,6 +41,7 @@ struct Cfg
     bool pin = true;
     bool runIdle = true;
     bool runMid = true;
+    bool singleMid;
     bool runBurst = true;
     bool runNear = true;
     uint avgCost = DEFAULT_AVG_COST;  // chunk hint for dump writes
@@ -76,18 +69,6 @@ __gshared ulong g_spinNs;
 __gshared uint g_burstN;
 __gshared uint g_avgCost = DEFAULT_AVG_COST;  // chunk hint for dump/sentinel writes
 __gshared uint g_small = 64;   // small-table threshold; 0 = auto
-
-long nowTicks() nothrow @nogc @system
-{
-    return MonoTime.currTime.ticks;
-}
-
-long ticksToNs(long dt) nothrow @nogc @system
-{
-    if (dt < 0) return 0;
-    immutable tps = MonoTime.ticksPerSecond;
-    return dt / tps * 1_000_000_000L + (dt % tps) * 1_000_000_000L / tps;
-}
 
 void rec(shared(size_t)* n, long* buf, long ns) nothrow @nogc @system
 {
@@ -139,23 +120,6 @@ extern(C) void sentCb(const(ulong)* bodyPtr, size_t bodyWords) nothrow @nogc @sy
     return;
 }
 
-uint onlineCpus() nothrow @nogc @system
-{
-    version (Windows)
-    {
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
-        return si.dwNumberOfProcessors;
-    }
-    else version (Posix)
-    {
-        immutable n = sysconf(_SC_NPROCESSORS_ONLN);
-        return n > 0 ? cast(uint) n : 0;
-    }
-    else
-        return 0;
-}
-
 void resetHist()
 {
     atomicStore(g_nlat, 0);
@@ -166,51 +130,16 @@ void resetHist()
     atomicStore(g_sent, 0L);
 }
 
-struct Pct
-{
-    size_t n;
-    long p50, p99, p999, mx;
-}
-
-void insertionSort(long[] a)
-{
-    foreach (i; 1 .. a.length)
-    {
-        immutable x = a[i];
-        sizediff_t j = cast(sizediff_t) i - 1;
-        while (j >= 0 && a[j] > x)
-        {
-            a[j + 1] = a[j];
-            --j;
-        }
-        a[j + 1] = x;
-    }
-}
-
-Pct pctOf(long* buf, size_t n)
-{
-    Pct p;
-    p.n = n;
-    if (n == 0)
-        return p;
-    insertionSort(buf[0 .. n]);
-    p.p50 = buf[n / 2];
-    p.p99 = buf[n ? (n - 1) * 99 / 100 : 0];
-    p.p999 = buf[n ? (n - 1) * 999 / 1000 : 0];
-    p.mx = buf[n - 1];
-    return p;
-}
-
 struct Row
 {
     Scene scene;
     uint nc;
     uint tlen;
     ulong spinNs;
-    Pct lat;
-    Pct wlat;
-    Pct first;
-    Pct last;
+    Quantiles lat;
+    Quantiles wlat;
+    Quantiles first;
+    Quantiles last;
     long miss;
     long zeros;
     long parked; // near-full: payloads before first 0
@@ -423,8 +352,8 @@ Row runIdle(Cfg cfg, uint nc)
         lat = g_lat + cfg.warmup;
         use = got - cfg.warmup;
     }
-    r.lat = pctOf(lat, use);
-    r.wlat = pctOf(g_wlat, histCount(g_nwlat));
+    r.lat = quantilesOf(lat[0 .. use]);
+    r.wlat = quantilesOf(g_wlat[0 .. histCount(g_nwlat)]);
     r.ok = r.lat.n > 0;
     if (!r.ok)
         r.err = "no samples";
@@ -527,8 +456,8 @@ Row runMid(Cfg cfg, uint nc, uint tlen, ulong spinNs)
         lat = g_lat + cfg.warmup;
         use = got - cfg.warmup;
     }
-    r.lat = pctOf(lat, use);
-    r.wlat = pctOf(g_wlat, histCount(g_nwlat));
+    r.lat = quantilesOf(lat[0 .. use]);
+    r.wlat = quantilesOf(g_wlat[0 .. histCount(g_nwlat)]);
     r.ok = r.lat.n > 0;
     if (!r.ok)
         r.err = r.miss ? "all misses" : "no samples";
@@ -610,9 +539,9 @@ Row runBurst(Cfg cfg, uint nc, uint tlen, ulong spinNs)
     stopFarm(s);
     if (r.err.length)
         return r;
-    r.lat = pctOf(g_lat, histCount(g_nlat));
-    r.first = pctOf(g_first, histCount(g_nfirst));
-    r.last = pctOf(g_last, histCount(g_nlast));
+    r.lat = quantilesOf(g_lat[0 .. histCount(g_nlat)]);
+    r.first = quantilesOf(g_first[0 .. histCount(g_nfirst)]);
+    r.last = quantilesOf(g_last[0 .. histCount(g_nlast)]);
     r.ok = r.lat.n > 0;
     if (!r.ok)
         r.err = "no samples";
@@ -729,20 +658,10 @@ Row runNear(Cfg cfg, uint nc)
     stopFarm(s);
     if (r.err.length)
         return r;
-    r.lat = pctOf(g_lat, histCount(g_nlat));
-    r.wlat = pctOf(g_wlat, histCount(g_nwlat));
+    r.lat = quantilesOf(g_lat[0 .. histCount(g_nlat)]);
+    r.wlat = quantilesOf(g_wlat[0 .. histCount(g_nwlat)]);
     r.ok = true; // zeros-only is still a result
     return r;
-}
-
-void fmtNs(char* buf, size_t n, long ns)
-{
-    if (ns >= 1_000_000)
-        snprintf(buf, n, "%.2fms", ns / 1e6);
-    else if (ns >= 1000)
-        snprintf(buf, n, "%.1fus", ns / 1e3);
-    else
-        snprintf(buf, n, "%lldns", cast(long) ns);
 }
 
 void printHeader()
@@ -804,14 +723,13 @@ void printRow(ref const Row r)
 
 Cfg parse(string[] args)
 {
-    import std.string : toStringz;
-
     Cfg c;
     for (size_t i = 1; i < args.length; ++i)
     {
         auto a = args[i];
         if (a == "--no-pin") { c.pin = false; continue; }
         if (a == "--huge") { c.huge = true; continue; }
+        if (a == "--single-mid") { c.singleMid = true; continue; }
         if (a == "--idle-only")
         {
             c.runMid = c.runBurst = c.runNear = false;
@@ -823,15 +741,16 @@ Cfg parse(string[] args)
             continue;
         }
         if (i + 1 >= args.length) break;
-        auto v = toStringz(args[++i]);
-        if (a == "--nc") c.nc = cast(uint) atoi(v);
-        else if (a == "--ac") c.avgCost = cast(uint) atoi(v);
-        else if (a == "--small") c.small = cast(uint) atoi(v);
-        else if (a == "--tlen") c.tlen = cast(uint) atoi(v);
-        else if (a == "--spin") c.spinNs = strtoull(v, null, 0);
-        else if (a == "--samples") c.samples = cast(uint) atoi(v);
-        else if (a == "--ln") c.ln = strtoull(v, null, 0);
-        else if (a == "--repeats") c.repeats = cast(uint) atoi(v);
+        auto v = args[++i];
+        if (a == "--nc") c.nc = parseUint(v);
+        else if (a == "--ac") c.avgCost = parseUint(v);
+        else if (a == "--small") c.small = parseUint(v);
+        else if (a == "--tlen") c.tlen = parseUint(v);
+        else if (a == "--spin") c.spinNs = parseUlong(v);
+        else if (a == "--samples") c.samples = parseUint(v);
+        else if (a == "--warmup") c.warmup = parseUint(v);
+        else if (a == "--ln") c.ln = parseUlong(v);
+        else if (a == "--repeats") c.repeats = parseUint(v);
         else --i;
     }
     return c;
@@ -842,12 +761,14 @@ unittest
     // Each numeric slice is followed by another digit outside its bounds.
     // Heap storage prevents compile-time slicing from producing a separate
     // NUL-terminated string literal for each prefix.
-    auto raw = "67 35 17 100001 0x10f".idup;
+    auto raw = "67 35 17 100001 0x10f 509".idup;
     auto c = parse(["tail", "--nc", raw[0 .. 1],
         "--ac", raw[3 .. 4], "--repeats", raw[6 .. 7],
-        "--samples", raw[9 .. 14], "--spin", raw[16 .. 20]]);
+        "--samples", raw[9 .. 14], "--spin", raw[16 .. 20],
+        "--warmup", raw[22 .. 24], "--single-mid"]);
     assert(c.nc == 6 && c.avgCost == 3 && c.repeats == 1);
     assert(c.samples == 10_000 && c.spinNs == 16);
+    assert(c.warmup == 50 && c.singleMid);
 }
 
 Row pickMedianP99(Row[] rs)
@@ -857,15 +778,7 @@ Row pickMedianP99(Row[] rs)
     foreach (ref t; rs)
         if (!t.ok)
             return t;
-    foreach (i; 0 .. rs.length)
-        foreach (j; i + 1 .. rs.length)
-            if (rs[j].lat.p99 < rs[i].lat.p99)
-            {
-                auto tmp = rs[i];
-                rs[i] = rs[j];
-                rs[j] = tmp;
-            }
-    return rs[rs.length / 2];
+    return medianBy!(r => r.lat.p99)(rs);
 }
 
 Row medIdle(Cfg cfg, uint nc)
@@ -907,7 +820,8 @@ void main(string[] args)
     if (!g_lat || !g_wlat || !g_first || !g_last)
         fatal("hist alloc");
 
-    immutable ncpu = cast(int) onlineCpus();
+    auto topology = discover();
+    immutable ncpu = cast(int) topology.logicalProcessorCount;
     if (cfg.avgCost > MAX_AVG_COST) fatal("avgCost out of range");
     printf("tail  Ln=%llu (%.1f MiB)  nc=%u  samples=%u  warmup=%u  cpus=%d  pin=%s  repeats=%u  huge=%s  avgCost=%u chunk=%u\n",
            cast(ulong) cfg.ln, cfg.ln * 8.0 / (1024.0 * 1024.0),
@@ -917,7 +831,6 @@ void main(string[] args)
     printf("metric: ticks before write() of 1-payload sentinel → first insn of its Call\n");
     if (cfg.pin)
     {
-        auto topology = discover();
         auto placement = choosePlacement(topology, cfg.nc);
         printPlacement(placement);
         printf("placement uses physical cores before SMT siblings; faster classes first\n");
@@ -939,12 +852,19 @@ void main(string[] args)
 
     if (cfg.runMid)
     {
-        emit(medMid(cfg, cfg.nc, 256, 0));
-        emit(medMid(cfg, cfg.nc, 256, 1000));
-        emit(medMid(cfg, cfg.nc, 256, 10_000));
-        emit(medMid(cfg, cfg.nc, 2048, 1000));
-        emit(medMid(cfg, cfg.nc, 8192, 1000));
-        emit(medMid(cfg, cfg.nc, 32, 1000));
+        if (cfg.singleMid)
+        {
+            emit(medMid(cfg, cfg.nc, cfg.tlen, cfg.spinNs));
+        }
+        else
+        {
+            emit(medMid(cfg, cfg.nc, 256, 0));
+            emit(medMid(cfg, cfg.nc, 256, 1000));
+            emit(medMid(cfg, cfg.nc, 256, 10_000));
+            emit(medMid(cfg, cfg.nc, 2048, 1000));
+            emit(medMid(cfg, cfg.nc, 8192, 1000));
+            emit(medMid(cfg, cfg.nc, 32, 1000));
+        }
     }
 
     if (cfg.runBurst)

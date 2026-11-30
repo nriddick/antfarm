@@ -25,6 +25,7 @@ module benchmark_farm_embed;
 
 import antfarm;
 import ant_fibers;
+import ant_fibers_bench_common : computeQuotaSmall, firstEligibleGroup, makeGroupHostOptions, pickGroupLps;
 import core.atomic;
 import core.thread : Thread;
 import core.time : Duration, MonoTime, seconds;
@@ -51,31 +52,6 @@ final class PoolCons
     bool subscribed;
 }
 
-/// Up to `workers` (0 = all) eligible CPUs of ONE LLC group, the group of the
-/// first eligible CPU. The fiber scene's host binds its single Farm to one
-/// group, so on multi-LLC hosts these runs are capped to that group's CPUs.
-ProcessorId[] pickLps(bool skipSmt, size_t workers)
-{
-    auto snap = CacheAwarePool.topology();
-    ProcessorId[] lps;
-    foreach (id; snap.eligibleProcessorsInLlc(firstEligibleGroup()))
-    {
-        if (skipSmt && snap.byId(id).smtSibling) continue;
-        lps ~= id;
-        if (workers != 0 && lps.length == workers) break;
-    }
-    return lps;
-}
-
-/// The LLC group of the first eligible CPU: the one group these runs use.
-ushort firstEligibleGroup()
-{
-    auto snap = CacheAwarePool.topology();
-    foreach (ref lp; snap.processors)
-        if (snap.isEligible(lp)) return lp.llcIndex;
-    throw new Exception("no eligible logical processors");
-}
-
 LogicalProcessor[] lpsToProcs(ProcessorId[] lps)
 {
     auto snap = CacheAwarePool.topology();
@@ -89,11 +65,9 @@ AntFarm* makeFarm(uint consumers)
 {
     enum ln = 1 << 22;
     enum k = 8;
-    enum segCap = ln / k;
     immutable slots = consumers + 1;
-    immutable quotaHeadroom = (k - 1) * segCap / slots;
-    immutable quotaSmall = quotaHeadroom > 16_384 ? 16_384 : quotaHeadroom;
-    return AntFarm.create(ringMiBFromUlongs(ln), k, consumers, 0, 0, slots, quotaSmall);
+    return AntFarm.create(ringMiBFromUlongs(ln), k, consumers, 0, 0, slots,
+        computeQuotaSmall(ln, k, slots));
 }
 
 void fillChunk(ref Callback header, ref ulong word, PayloadEntry[] chunk)
@@ -280,29 +254,10 @@ double runPool(size_t n, uint avgCost, ProcessorId[] lps, bool spin)
 
 double runFiberPump(size_t n, uint avgCost, ProcessorId[] lps)
 {
-    // The host's Farm, sized as makeFarm: one small producer per worker
-    // (flush token) plus the control thread, quota capped at 16384.
-    enum ln = 1 << 22;
-    enum k = 8;
-    enum segCap = ln / k;
-    immutable slots = cast(uint) lps.length + 1;
-    immutable quotaHeadroom = (k - 1) * segCap / slots;
     immutable group = CacheAwarePool.topology().byId(lps[0]).llcIndex;
     auto domain = new FiberDomain;
     auto fibers = new FiberGroups(domain, 256, avgCost);
-    GroupHostOptions opt;
-    opt.workers = cast(uint) lps.length;
-    opt.groups = HostGroups.only(group);
-    opt.pool.processors = lps;
-    opt.pool.skipSmtSiblings = false;
-    opt.pool.placement = WorkerPlacement.pin;
-    opt.caller = CallerPlacement.unchanged; // the producer thread stays unpinned
-    opt.idleTimeout = Duration.max;         // park until woken, as before
-    opt.farm.ringMiB = ringMiBFromUlongs(ln);
-    opt.farm.k = k;
-    opt.farm.quotaSmall = quotaHeadroom > 16_384 ? 16_384 : quotaHeadroom;
-    opt.attachments = [fibers.attachment];
-    auto host = new GroupHost(opt);
+    auto host = new GroupHost(makeGroupHostOptions(lps, fibers.attachment));
     scope (exit) host.close();
     scope (exit) domain.beginShutdown();
     writefln("  fiber lane on group %s: %s", group, host.summary());
@@ -338,7 +293,7 @@ void main(string[] args)
     ];
     foreach (scene; scenes)
     {
-        auto lps = pickLps(scene.skipSmt, scene.workers);
+        auto lps = pickGroupLps(scene.skipSmt, scene.workers);
         if (lps.length == 0) continue;
         writefln("\n%s  workers=%s group=%s cpus=%s", scene.name, lps.length,
                  firstEligibleGroup(), formatCpuList(lps));

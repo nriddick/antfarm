@@ -21,6 +21,9 @@ antfarm package after); benchmark imports are mapped between layouts.
 """
 import argparse,hashlib,json,os,pathlib,random,re,statistics,subprocess,sys,tempfile,time
 P=pathlib.Path
+_HERE=P(__file__).resolve().parent
+if str(_HERE) not in sys.path:sys.path.insert(0,str(_HERE))
+import _perf_common as _common  # noqa: E402
 
 
 def require_linux(parser):
@@ -69,15 +72,11 @@ def map_modules(source,origin,target):
     def imports(m):return m.group(1)+re.sub(r'(?<![\w.])[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*',module,m.group(2))
     return re.sub(r'(\bimport\s+)([^;:]+)',imports,source),sorted(applied)
 
-def sha(path):return hashlib.sha256(P(path).read_bytes()).hexdigest()
+def sha(path):return _common.sha256_file(path)
 def command(cmd,**kw):return subprocess.check_output(cmd,text=True,**kw)
 def cpuinfo():
-    result=[]
-    for b in P('/proc/cpuinfo').read_text().strip().split('\n\n'):
-        d=dict(line.split(':',1) for line in b.splitlines() if ':' in line)
-        d={k.strip():v.strip() for k,v in d.items()}
-        result.append({k:d.get(k) for k in ('processor','physical id','core id','cpu MHz','model name')})
-    return result
+    return [{k:d.get(k) for k in ('processor','physical id','core id','cpu MHz','model name')}
+            for d in _common.parse_cpuinfo(P('/proc/cpuinfo').read_text())]
 
 def ticks():
     result={}
@@ -136,7 +135,7 @@ def boot_ci(ratios):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--repo',type=P,default=P(__file__).resolve().parents[2]);p.add_argument('--base',required=True);p.add_argument('--candidate')
+    p.add_argument('--repo',type=P,default=_common.ROOT);p.add_argument('--base',required=True);p.add_argument('--candidate')
     p.add_argument('--archive',type=P,help="Defaults to the REPO layout's archive: tests/actors/.build/mimalloc-v3.7.0/libmimalloc.a (actor_torture/.build/... before 1.8.2)");p.add_argument('--output',type=P,required=True)
     p.add_argument('--boundary',action='store_true',help='Collect >=20 matched pairs per cell (default 20): the rerun for flagged cells')
     p.add_argument('--control',action='store_true',help='Compare base to itself and require byte-identical binaries')
@@ -188,14 +187,11 @@ def main():
     if a.output.exists():p.error('output must be new (avoid overwriting evidence)')
     a.output.mkdir(parents=True)
     a.archive=(a.archive or a.repo/LAYOUTS[tree_layout(a.repo)]['archive']).resolve()
-    def dump(name,obj):(a.output/name).write_text(json.dumps(obj,indent=2)+'\n')
-    governors={}
-    for c in pins:
-        path=P(f'/sys/devices/system/cpu/cpu{c}/cpufreq/scaling_governor')
-        governors[c]=path.read_text().strip() if path.exists() else 'unavailable'
+    def dump(name,obj):_common.write_json(a.output/name,obj)
+    governors={c:_common.read_text(f'/sys/devices/system/cpu/cpu{c}/cpufreq/scaling_governor','unavailable') for c in pins}
     initial_load=os.getloadavg()
     meta=dict(arguments={k:str(v) if isinstance(v,P) else v for k,v in vars(a).items()},harness_sha256=sha(__file__),topology=topo,governors=governors,
-        aslr=P('/proc/sys/kernel/randomize_va_space').read_text().strip() if P('/proc/sys/kernel/randomize_va_space').exists() else 'unavailable',
+        aslr=_common.read_text('/proc/sys/kernel/randomize_va_space','unavailable'),
         initial_load=initial_load,controller_shares_core_with=[] if a.build_only else [c for c in pins[1:max(profiles)+1] if cores[c]==cores[pins[0]]],compiler=command(['ldc2','--version']),archive_sha256=sha(a.archive),builds={},
         note='Five warmup cycles. Serial builds/runs. Own benchmark sources unless benchmark-ref. Initial load is recorded, not gated. Background CPU off the pinned set is telemetry; a sample is excluded only when the pinned CPUs were shared or the run timed out.')
     dump('metadata.json',meta)

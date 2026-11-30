@@ -29,13 +29,10 @@ struct Placement
     bool crossesLlc;
 }
 
-// Fill one physical group before the next: within a group, one thread per
-// physical core first (faster classes first), then that group's SMT
-// siblings. Measured on the 5900XT, keeping a workload inside one CCD and
-// using its siblings beats spreading primaries across both CCDs (private
-// roots at 16 threads: 69.6 versus 38.5 Mcycles/s). `llc >= 0` restricts
-// the candidates to that physical group.
-Placement choosePlacement(ref const TopologySnapshot topology, uint count, int llc = -1)
+/// Eligible processors in placement order: one physical group at a time, one
+/// thread per physical core first (faster classes first), then that group's
+/// SMT siblings. `llc >= 0` restricts candidates to that physical group.
+PlacedCpu[] orderedEligibleProcessors(ref const TopologySnapshot topology, int llc = -1)
 {
     auto processors = topology.processors.dup;
     sort!((a, b) => a.llcIndex != b.llcIndex ? a.llcIndex < b.llcIndex
@@ -49,6 +46,18 @@ Placement choosePlacement(ref const TopologySnapshot topology, uint count, int l
         if (llc >= 0 && p.llcIndex != llc) continue;
         order ~= PlacedCpu(ProcessorId.of(p), p.llcIndex, p.coreIndex);
     }
+    return order;
+}
+
+// Fill one physical group before the next: within a group, one thread per
+// physical core first (faster classes first), then that group's SMT
+// siblings. Measured on the 5900XT, keeping a workload inside one CCD and
+// using its siblings beats spreading primaries across both CCDs (private
+// roots at 16 threads: 69.6 versus 38.5 Mcycles/s). `llc >= 0` restricts
+// the candidates to that physical group.
+Placement choosePlacement(ref const TopologySnapshot topology, uint count, int llc = -1)
+{
+    auto order = orderedEligibleProcessors(topology, llc);
     enforce(order.length != 0, "no logical processors discovered");
     Placement result;
     result.consumers = new PlacedCpu[count];
@@ -295,10 +304,32 @@ RolePlan planRoles(ref const TopologySnapshot t, in RoleRequest r)
     return plan;
 }
 
+/// Sentinel for a thread whose CPU was never observed.
+enum unobserved = ProcessorId(ushort.max, ushort.max);
+
 /// Text form `g:lp`.
 string cpuText(ProcessorId id)
 {
-    return id.group.to!string ~ ":" ~ id.lp.to!string;
+    return id.to!string;
+}
+
+/// Calling thread's currently observed processor, or `unobserved`.
+ProcessorId observedProcessor(ref const TopologySnapshot t)
+{
+    auto p = t.current();
+    return p is null ? unobserved : ProcessorId.of(*p);
+}
+
+/// JSON value for an observed processor: `null` when unobserved, else `g:lp`.
+JSONValue observedJson(ProcessorId id)
+{
+    return id == unobserved ? JSONValue(null) : JSONValue(cpuText(id));
+}
+
+/// Sorted, compact CPU list string (e.g. `"0-3,8"`).
+string formatSortedCpuList(const(ProcessorId)[] ids)
+{
+    return formatCpuList(ids.dup.sort().array);
 }
 
 /// The topology object shared by the `c2c` and `offccd` JSON reports.
@@ -377,7 +408,7 @@ JSONValue planJson(ref const RolePlan plan)
     }
     JSONValue lists = JSONValue(string[string].init);
     foreach (k, ids; byKey)
-        lists[k] = formatCpuList(ids.sort().array);
+        lists[k] = formatSortedCpuList(ids);
     j["cpus"] = lists;
     j["threads"] = threads;
     j["controller"] = plan.ok ? threadJson(plan.controller) : JSONValue(null);
@@ -433,8 +464,8 @@ unittest
 unittest
 {
     // Two LLCs (5900XT-like, scaled down): LPs 0-3 on LLC 0 and 4-7 on LLC 1,
-    // SMT sibling N+8. The default order crosses LLCs once LLC 0's cores are
-    // used; the llc filter keeps every role inside one group.
+    // SMT sibling N+8. The default order fills LLC 0 (cores, then siblings)
+    // before crossing to LLC 1; the llc filter keeps every role inside one group.
     TopologySnapshot topology;
     foreach (i; 0 .. 16)
     {
@@ -445,8 +476,14 @@ unittest
         p.smtSibling = i >= 8;
         topology.processors ~= p;
     }
-    auto wide = choosePlacement(topology, 4);
+    auto inLlc0 = choosePlacement(topology, 4);
+    assert(inLlc0.consumers[3].id == ProcessorId(0, 3) && inLlc0.consumers[3].llc == 0);
+    assert(inLlc0.producer.id == ProcessorId(0, 8) && inLlc0.producer.llc == 0);
+    assert(!inLlc0.crossesLlc);
+
+    auto wide = choosePlacement(topology, 8);
     assert(wide.consumers[3].id == ProcessorId(0, 3) && wide.consumers[3].llc == 0);
+    assert(wide.consumers[4].id == ProcessorId(0, 8) && wide.consumers[4].llc == 0);
     assert(wide.producer.id == ProcessorId(0, 4) && wide.producer.llc == 1);
     assert(wide.crossesLlc);
 

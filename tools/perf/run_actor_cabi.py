@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Matched Linux C/D lifecycle timings and separate exact-allocation diagnostics."""
 import argparse
-import hashlib
 import importlib.util
 import itertools
 import json
@@ -10,9 +9,15 @@ from pathlib import Path
 import platform
 import statistics
 import subprocess
+import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[2]
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import _perf_common as _common  # noqa: E402
+
+ROOT = _common.ROOT
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -31,7 +36,7 @@ def main():
     obj, binary = out / "d.o", out / "actor_cabi"
     build.run(["ldc2", "-betterC", "-O2", "-release", "-I.", "-Icabi/source", "-c",
                "tools/perf/actor_cabi.d", "-of=" + str(obj)])
-    archive = ROOT / "tests/actors/.build/mimalloc-v3.7.0/libmimalloc.a"
+    archive = _common.mimalloc_archive(is_windows=False)
     build.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Iinclude",
                "-Ithird_party/mimalloc/include", "tools/perf/actor_cabi.c", obj, lib,
                archive, "-pthread", "-lrt", "-latomic", "-o", binary])
@@ -39,13 +44,13 @@ def main():
                 "affinity": sorted(os.sched_getaffinity(0)), "repeats": args.repeats,
                 "target_seconds": args.seconds, "compiler": subprocess.check_output(["ldc2", "--version"], text=True),
                 "c_compiler": subprocess.check_output(["cc", "--version"], text=True),
-                "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
-                "mimalloc_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                "revision": _common.git_rev(),
+                "binary_sha256": _common.sha256_file(binary),
+                "mimalloc_sha256": _common.sha256_file(archive),
                 "scope": "create/copy + idle retire/reclaim; D erased scalar versus C scalar/batch; no callbacks or wave throughput",
                 "counting": "separate allocator diagnostics, timing counters disabled; logical copies from one memcpy per actor",
                 "limitations": "descriptive microbenchmark, no background-load rejection; pinning uses first allowed logical CPUs"}
-    (out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    _common.write_json(out / "metadata.json", metadata)
     if args.build_only: return
     env = {**os.environ, "ANTFARM_HUGE_PAGES": "0"}
     def run(mode, size, creators, remote, mimalloc, rounds, counted):
@@ -75,6 +80,6 @@ def main():
                        ranges={k: [min(v), max(v)] for k, v in timings.items()})
             summary.append(row)
             print(json.dumps(row), flush=True)
-            (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            _common.write_json(out / "summary.json", summary)
 if __name__ == "__main__":
     main()

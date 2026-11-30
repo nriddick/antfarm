@@ -4,14 +4,14 @@
 Run: python3 -B -m unittest tools/perf/test_llc_split.py
 Topology and output are synthetic; nothing is built or timed.
 """
-import importlib.util
 import pathlib
+import sys
 import unittest
 
-HERE = pathlib.Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("llc_split", HERE / "llc_split.py")
-llc = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(llc)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _test_helpers import load_perf_module  # noqa: E402
+
+llc = load_perf_module("llc_split")
 
 # The 5900XT in placement order: each CCD's cores, then their SMT siblings.
 GROUPS = [list(range(0, 8)) + list(range(16, 24)), list(range(8, 16)) + list(range(24, 32))]

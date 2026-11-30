@@ -4,15 +4,14 @@
 Run: python3 -m unittest tools/perf/test_private_lifecycle_matrix.py
 The script is import-safe, so no benchmark or subprocess work happens.
 """
-import importlib.util
 import pathlib
+import sys
 import unittest
 
-HERE = pathlib.Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location('private_lifecycle_matrix',
-                                              HERE / 'private_lifecycle_matrix.py')
-plm = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(plm)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _test_helpers import load_perf_module  # noqa: E402
+
+plm = load_perf_module('private_lifecycle_matrix')
 
 NARROW = '0,1,2,3,4,5'
 WIDE = ','.join(map(str, range(12)))

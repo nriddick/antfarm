@@ -23,15 +23,16 @@ Every part must exit 0 and parse for the sample to count. Linux only.
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import _perf_common as _common  # noqa: E402
 import run_performance_md as rpm  # noqa: E402
 
 
@@ -170,9 +171,8 @@ def measure(args, raw_dir):
                "requested_runs": args.runs,
                "status": "ok" if len(values) == args.runs else "failed"}
         if values:
-            row.update(median=statistics.median(values),
-                       stddev=statistics.stdev(values) if len(values) > 1 else 0.0,
-                       values=values)
+            st = _common.sample_stats(values)
+            row.update(median=st["median"], stddev=st["stddev"], values=values)
         rows.append(row)
     return groups, rows
 
@@ -206,9 +206,11 @@ def main(argv=None):
     raw_dir.mkdir()
     meta = rpm.host_metadata()
     groups, rows = measure(args, raw_dir)
-    (args.out / "summary.json").write_text(json.dumps(
+    _common.write_json(
+        args.out / "summary.json",
         {"metadata": meta, "llc_groups": groups, "runs": args.runs, "n": args.n,
-         "results": rows}, indent=2))
+         "results": rows},
+    )
     write_markdown(rows, args.threads, args.out / "tables.md")
     failed = [r for r in rows if r["status"] != "ok"]
     for r in failed:

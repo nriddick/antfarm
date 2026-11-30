@@ -7,7 +7,6 @@ build or timing work happens and the tests run in well under a second each.
 """
 import contextlib
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -20,9 +19,11 @@ import unittest
 from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location('perf_gate', HERE / 'perf_gate.py')
-perf_gate = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(perf_gate)
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+from _test_helpers import load_perf_module  # noqa: E402
+
+perf_gate = load_perf_module('perf_gate')
 
 ALL_MODES = ('actor,wave,inbox,private,private-remote,tree,tree-wait,tree-cont,'
              'tree-pipelined,dtor,subset,subset-whole,subset-whole-unreserved,'

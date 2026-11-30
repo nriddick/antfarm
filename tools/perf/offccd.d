@@ -16,17 +16,17 @@
 module offccd;
 
 import antfarm;
+import perf_common : nowTicks, quantilesOf, spreadOf, ticksToNs;
 import placement;
 import threadpool.pin : liveOsMask;
 import threadpool.topology : CpuListException, ProcessorId, TopologySnapshot, discover,
-    formatCpuList, parseCpuList;
+    parseCpuList;
 
 import core.atomic;
 import core.memory : GC;
 import core.thread;
 import core.time;
 import std.algorithm : max, min, sort, sum;
-import std.array : array;
 import std.conv : to;
 import std.format : format;
 import std.json : JSONValue;
@@ -109,8 +109,6 @@ align(128) struct Slot
     ProcessorId observedStart = unobserved, observedEnd = unobserved;
 }
 
-enum unobserved = ProcessorId(ushort.max, ushort.max);
-
 __gshared Opts g_opts;
 __gshared const(TopologySnapshot)* g_snap;
 __gshared AntFarm* g_farm;
@@ -136,18 +134,6 @@ long* tlsLat;
 size_t tlsLatN, tlsLatCap;
 
 enum ulong latFlag = 1UL << 63;
-
-long nowTicks() nothrow @nogc @system
-{
-    return MonoTime.currTime.ticks;
-}
-
-long ticksToNs(long dt) nothrow @nogc @system
-{
-    if (dt < 0) return 0;
-    immutable tps = MonoTime.ticksPerSecond;
-    return dt / tps * 1_000_000_000L + (dt % tps) * 1_000_000_000L / tps;
-}
 
 /// The dependent LCG chain used as callback cost: no memory traffic, no
 /// clock reads.
@@ -183,23 +169,6 @@ alias cbTouchAlt = cbBody!true;
 
 // ---- thread helpers -------------------------------------------------------
 
-void pause() nothrow @nogc
-{
-    version (LDC)
-    {
-        import ldc.gccbuiltins_x86 : __builtin_ia32_pause;
-        __builtin_ia32_pause();
-    }
-    else version (D_InlineAsm_X86_64)
-        asm nothrow @nogc { rep; nop; }
-}
-
-ProcessorId observed()
-{
-    auto p = g_snap.current();
-    return p is null ? unobserved : ProcessorId.of(*p);
-}
-
 /// Pin the calling thread to slot `i`'s planned CPU. False if refused.
 bool pinSelf(size_t i, ProcessorId cpu)
 {
@@ -209,7 +178,7 @@ bool pinSelf(size_t i, ProcessorId cpu)
     s.pinAttempted = true;
     if (s.pin != PinOutcome.pinned)
         return false;
-    s.observedStart = observed();
+    s.observedStart = observedProcessor(*g_snap);
     return true;
 }
 
@@ -282,7 +251,7 @@ void consumerMain(size_t i)
         else
             phasedConsume(v, s, i);
     }
-    s.observedEnd = observed();
+    s.observedEnd = observedProcessor(*g_snap);
     s.sink = tlsSink;
     if (tlsLat !is null)
         g_lat[i] = g_lat[i][0 .. tlsLatN];
@@ -423,7 +392,7 @@ void producerMain(size_t i)
         else
             phasedProduce(w, tok, s);
     }
-    s.observedEnd = observed();
+    s.observedEnd = observedProcessor(*g_snap);
     g_farm.unregisterProducer(tok);
     atomicStore!(MemoryOrder.rel)(s.finished, 1UL);
 }
@@ -565,15 +534,15 @@ void scanRound(ulong from, ulong to, ref ScanResult r)
 
 JSONValue pctJson(long[] xs)
 {
-    auto s = xs.dup.sort().array;
+    auto q = quantilesOf(xs.dup);
     JSONValue j;
-    j["n"] = s.length;
-    if (s.length)
+    j["n"] = q.n;
+    if (q.n)
     {
-        j["p50"] = s[s.length / 2];
-        j["p99"] = s[(s.length - 1) * 99 / 100];
-        j["p999"] = s[(s.length - 1) * 999 / 1000];
-        j["max"] = s[$ - 1];
+        j["p50"] = q.p50;
+        j["p99"] = q.p99;
+        j["p999"] = q.p999;
+        j["max"] = q.mx;
     }
     return j;
 }
@@ -613,13 +582,6 @@ JSONValue sharesJson(const double[] xs, const string[] locs)
     return j;
 }
 
-double median(double[] xs)
-{
-    if (xs.length == 0) return double.nan;
-    auto s = xs.dup.sort().array;
-    return s.length % 2 ? s[$ / 2] : (s[$ / 2 - 1] + s[$ / 2]) / 2;
-}
-
 JSONValue mhzOf(ProcessorId id)
 {
     version (linux)
@@ -635,11 +597,6 @@ JSONValue mhzOf(ProcessorId id)
     }
     else
         return JSONValue(null);
-}
-
-JSONValue observedJson(ProcessorId id)
-{
-    return id == unobserved ? JSONValue(null) : JSONValue(cpuText(id));
 }
 
 // ---- main -----------------------------------------------------------------
@@ -786,7 +743,7 @@ JSONValue configJson(ref const Opts o)
     c["smt_p"] = o.req.smtP;
     c["smt_c"] = o.req.smtC;
     c["cpus_restriction"] = o.req.cpus.length
-        ? JSONValue(formatCpuList(o.req.cpus.dup.sort().array)) : JSONValue(null);
+        ? JSONValue(formatSortedCpuList(o.req.cpus)) : JSONValue(null);
     c["cost"] = o.cost;
     c["cost_ns"] = costNs(o.cost);
     c["batch"] = o.batch;
@@ -803,329 +760,213 @@ JSONValue configJson(ref const Opts o)
     return c;
 }
 
-void run(ref RolePlan plan, ref JSONValue out_)
+void sampleMhz(JSONValue[] mhz)
 {
-    auto o = g_opts;
-    g_threads = plan.threads ~ plan.controller;
-    immutable n = plan.threads.length;
-    immutable ctl = n; // controller slot
-    foreach (k, th; plan.threads)
-        (th.role == "consumer" ? g_consumers : g_producers) ~= k;
-    immutable totalC = cast(uint) g_consumers.length;
-    immutable totalP = cast(uint) g_producers.length;
+    foreach (k; 0 .. mhz.length)
+        mhz[k] = mhzOf(g_threads[k].cpu.id);
+}
 
-    // GC arrays are only 16-byte aligned; align the slots by hand. Slots
-    // hold no GC pointers.
-    g_slotMem = GC.malloc((n + 1) * Slot.sizeof + Slot.alignof, GC.BlkAttr.NO_SCAN);
-    g_slots = cast(Slot*)((cast(size_t) g_slotMem + Slot.alignof - 1) & ~(Slot.alignof - 1));
-    foreach (k; 0 .. n + 1)
-        g_slots[k] = Slot.init;
-    g_firstCb = new long[][](n + 1);
-    g_lat = new long[][](n + 1);
-
-    void finish(string status, string reason)
-    {
-        out_["status"] = status;
-        out_["reason"] = reason.length ? JSONValue(reason) : JSONValue(null);
-    }
-
-    // Controller: pin, then calibrate the cost chain on its CPU.
-    auto cs = &g_slots[ctl];
-    if (!pinSelf(ctl, plan.controller.cpu.id))
-    {
-        out_["threads"] = threadsJson(n, null);
-        return finish("invalid", "pin-" ~ cs.pin.to!string);
-    }
-    immutable itersPerNs = calibrate();
-    g_costIters = cast(ulong)(costNs(o.cost) * itersPerNs);
-
-    if (totalC == 0 || totalP == 0)
-    {
-        out_["threads"] = threadsJson(n, null);
-        return finish("skipped", "needs-producer-and-consumer");
-    }
-    immutable sq = sqcsOf(totalC);
-    immutable quotaSmall = max(4096UL, tableWords(o.layout, o.batch, sq, o.bodyWords));
-    auto f = AntFarm.create(ringMiB, ringK, totalC, 0, 0, totalP, quotaSmall,
-        DEFAULT_SMALL_TABLE_THRESHOLD);
-    g_farm = f;
-    scope (exit) f.destroy();
-
-    g_hdr = Callback.init;
-
-    g_hdr = &cbTouch;
-    g_hdrAlt = g_hdr;
-    g_hdrAlt = &cbTouchAlt;
-
-    // Phased round budget: whole batches per producer, with one extra table
-    // header per write as margin for quota splits.
-    immutable budgetWords = cast(ulong)(o.roundFrac * f.Ln);
-    immutable perWrite = tableWords(o.layout, o.batch, sq, o.bodyWords)
-        + tableWords(o.layout, 0, sq, o.bodyWords);
-    g_share = max(1UL, budgetWords / totalP / perWrite) * o.batch;
-    immutable roundItems = g_share * totalP;
-
-    atomicStore(g_phase.v, 0UL);
-    atomicStore(g_ready.v, 0UL);
-    atomicStore(g_target.v, 0UL);
-
-    GC.collect();
-    GC.disable();
-    scope (exit) GC.enable();
-    auto jobs = new Job[n];
-    auto threads = new Thread[n];
+ulong[] snapshotItems(size_t n)
+{
+    auto r = new ulong[n];
     foreach (k; 0 .. n)
-    {
-        jobs[k] = new Job(k);
-        threads[k] = new Thread(&jobs[k].run);
-        threads[k].start();
-    }
+        r[k] = atomicLoad!(MemoryOrder.acq)(g_slots[k].items);
+    return r;
+}
 
-    string failure;
-    immutable setupDeadline = MonoTime.currTime + 5.seconds;
-    while (atomicLoad!(MemoryOrder.acq)(g_ready.v) < n)
+ulong sumOf(const ulong[] v, const size_t[] idx)
+{
+    ulong s;
+    foreach (k; idx) s += v[k];
+    return s;
+}
+
+void runStreamMode(ref const Opts o, size_t n, ulong[] winItems, ref double windowSecs,
+    JSONValue[] mhz, ref JSONValue agg, ref string failure)
+{
+    setPhase(phRun);
+    Thread.sleep(o.warmMs.msecs);
+    auto t0 = MonoTime.currTime;
+    auto base = snapshotItems(n);
+    auto prev = base;
+    auto tPrev = t0;
+    double[] subRates;
+    immutable sub = o.windowMs * 1000 / o.subwindows; // usecs
+    foreach (w; 1 .. o.subwindows + 1)
     {
-        if (MonoTime.currTime > setupDeadline) { failure = "setup-timeout"; break; }
+        auto until = t0 + (w * sub).usecs;
+        auto now = MonoTime.currTime;
+        if (until > now)
+            Thread.sleep(until - now);
+        auto cur = snapshotItems(n);
+        auto tNow = MonoTime.currTime;
+        immutable dt = (tNow - tPrev).total!"nsecs" / 1e9;
+        subRates ~= cast(double)(sumOf(cur, g_consumers) - sumOf(prev, g_consumers)) / dt;
+        prev = cur;
+        tPrev = tNow;
+        if (w == (o.subwindows + 1) / 2)
+            sampleMhz(mhz);
+    }
+    windowSecs = (tPrev - t0).total!"nsecs" / 1e9;
+    foreach (k; 0 .. n)
+        winItems[k] = prev[k] - base[k];
+    setPhase(phStop);
+    immutable drainDeadline = MonoTime.currTime + 10.seconds;
+    bool producersDone;
+    while (!producersDone)
+    {
+        producersDone = true;
+        foreach (k; g_producers)
+            if (atomicLoad!(MemoryOrder.acq)(g_slots[k].finished) == 0)
+                producersDone = false;
+        if (MonoTime.currTime > drainDeadline) { failure = "drain-timeout"; break; }
         Thread.yield();
     }
-    if (!failure.length)
-        foreach (k; 0 .. n)
-        {
-            if (g_slots[k].pin != PinOutcome.pinned)
-                failure = "pin-" ~ g_slots[k].pin.to!string;
-            else if (g_slots[k].setupFailed)
-                failure = g_threads[k].role == "consumer" ? "subscribe-failed" : "register-failed";
-            if (failure.length) break;
-        }
-    // A setup failure leaves threads unpinned or unobserved, which the pin
-    // verdict would report as a mismatch; the setup reason is the cause.
-    immutable setupFailure = failure;
-    immutable cf = atomicLoad(f.Cf);
+    ulong produced;
+    foreach (k; g_producers)
+        produced += atomicLoad!(MemoryOrder.acq)(g_slots[k].items);
+    atomicStore!(MemoryOrder.rel)(g_target.v, produced);
+    while (!failure.length && !sumReached(produced))
+    {
+        if (MonoTime.currTime > drainDeadline) { failure = "drain-timeout"; break; }
+        Thread.yield();
+    }
+    setPhase(failure.length ? phAbort : phFinish);
+    agg["subwindow_rates"] = subRates;
+    agg["subwindow_median_rate"] = subRates.length ? spreadOf(subRates).median : double.nan;
+}
 
-    JSONValue agg, phased, scanJ;
-    ulong[] winItems = new ulong[n];
-    double windowSecs = 0;
-    JSONValue[] mhz = new JSONValue[n + 1];
-    mhz[] = JSONValue(null);
-    void sampleMhz()
+void runPhasedMode(ref const Opts o, AntFarm* f, size_t n, ulong roundItems, ulong budgetWords,
+    ulong[] winItems, ref double windowSecs, JSONValue[] mhz, ref JSONValue phased,
+    ref JSONValue scanJ, ref string failure)
+{
+    // Phased: PUBLISH(r) then CONSUME(r), repeated through warmup and the
+    // window; only window rounds count. The claim scan runs between
+    // rounds, untimed.
+    immutable start = MonoTime.currTime;
+    bool measuring;
+    MonoTime windowStart;
+    ulong[] base;
+    ulong r, target;
+    long pubNs, conNs, gateNs;
+    ulong rounds, polls, pollNs, maxWords, sumWords;
+    bool mhzDone;
+    ScanResult scan;
+    bool waitFor(bool delegate() cond)
     {
-        foreach (k; 0 .. n + 1)
-            mhz[k] = mhzOf(g_threads[k].cpu.id);
-    }
-    ulong[] snapshot()
-    {
-        auto r = new ulong[n];
-        foreach (k; 0 .. n)
-            r[k] = atomicLoad!(MemoryOrder.acq)(g_slots[k].items);
-        return r;
-    }
-    ulong sumOf(const ulong[] v, const size_t[] idx)
-    {
-        ulong s;
-        foreach (k; idx) s += v[k];
-        return s;
-    }
-
-    if (failure.length)
-        setPhase(phAbort);
-    else if (o.mode == Mode.stream)
-    {
-        setPhase(phRun);
-        Thread.sleep(o.warmMs.msecs);
-        auto t0 = MonoTime.currTime;
-        auto base = snapshot();
-        auto prev = base;
-        auto tPrev = t0;
-        double[] subRates;
-        immutable sub = o.windowMs * 1000 / o.subwindows; // usecs
-        foreach (w; 1 .. o.subwindows + 1)
+        immutable deadline = MonoTime.currTime + 2.seconds;
+        immutable t0 = nowTicks();
+        ulong p;
+        while (!cond())
         {
-            auto until = t0 + (w * sub).usecs;
-            auto now = MonoTime.currTime;
-            if (until > now)
-                Thread.sleep(until - now);
-            auto cur = snapshot();
-            auto tNow = MonoTime.currTime;
-            immutable dt = (tNow - tPrev).total!"nsecs" / 1e9;
-            subRates ~= cast(double)(sumOf(cur, g_consumers) - sumOf(prev, g_consumers)) / dt;
-            prev = cur;
-            tPrev = tNow;
-            if (w == (o.subwindows + 1) / 2)
-                sampleMhz();
+            foreach (k; 0 .. 64) pause();
+            ++p;
+            if ((p & 1023) == 0 && MonoTime.currTime > deadline)
+                return false;
         }
-        windowSecs = (tPrev - t0).total!"nsecs" / 1e9;
-        foreach (k; 0 .. n)
-            winItems[k] = prev[k] - base[k];
-        setPhase(phStop);
-        immutable drainDeadline = MonoTime.currTime + 10.seconds;
-        bool producersDone;
-        while (!producersDone)
+        if (measuring)
         {
-            producersDone = true;
+            polls += p;
+            pollNs += ticksToNs(nowTicks() - t0);
+        }
+        return true;
+    }
+    for (;;)
+    {
+        auto now = MonoTime.currTime;
+        if (!measuring && now - start >= o.warmMs.msecs)
+        {
+            measuring = true;
+            windowStart = now;
+            base = snapshotItems(n);
+        }
+        if (measuring && now - windowStart >= o.windowMs.msecs)
+            break;
+        if (measuring && !mhzDone && now - windowStart >= (o.windowMs / 2).msecs)
+        {
+            sampleMhz(mhz);
+            mhzDone = true;
+        }
+        ++r;
+        immutable wtStart = atomicLoad(f.Wt);
+        immutable flip1 = nowTicks();
+        atomicStore!(MemoryOrder.rel)(g_flipTicks.v, cast(ulong) flip1);
+        setPhase(phPublish, r);
+        immutable rr = r;
+        if (!waitFor(() {
             foreach (k; g_producers)
-                if (atomicLoad!(MemoryOrder.acq)(g_slots[k].finished) == 0)
-                    producersDone = false;
-            if (MonoTime.currTime > drainDeadline) { failure = "drain-timeout"; break; }
-            Thread.yield();
-        }
-        ulong produced;
-        foreach (k; g_producers)
-            produced += atomicLoad!(MemoryOrder.acq)(g_slots[k].items);
-        atomicStore!(MemoryOrder.rel)(g_target.v, produced);
-        while (!failure.length && !sumReached(produced))
-        {
-            if (MonoTime.currTime > drainDeadline) { failure = "drain-timeout"; break; }
-            Thread.yield();
-        }
-        setPhase(failure.length ? phAbort : phFinish);
-        agg["subwindow_rates"] = subRates;
-        agg["subwindow_median_rate"] = median(subRates);
-    }
-    else
-    {
-        // Phased: PUBLISH(r) then CONSUME(r), repeated through warmup and the
-        // window; only window rounds count. The claim scan runs between
-        // rounds, untimed.
-        immutable start = MonoTime.currTime;
-        bool measuring;
-        MonoTime windowStart;
-        ulong[] base;
-        ulong r, target;
-        long pubNs, conNs, gateNs;
-        ulong rounds, polls, pollNs, maxWords, sumWords;
-        bool mhzDone;
-        ScanResult scan;
-        bool waitFor(bool delegate() cond)
-        {
-            immutable deadline = MonoTime.currTime + 2.seconds;
-            immutable t0 = nowTicks();
-            ulong p;
-            while (!cond())
-            {
-                foreach (k; 0 .. 64) pause();
-                ++p;
-                if ((p & 1023) == 0 && MonoTime.currTime > deadline)
+                if (atomicLoad!(MemoryOrder.acq)(g_slots[k].doneRound) != rr)
                     return false;
-            }
-            if (measuring)
-            {
-                polls += p;
-                pollNs += ticksToNs(nowTicks() - t0);
-            }
             return true;
-        }
-        for (;;)
+        }))
         {
-            auto now = MonoTime.currTime;
-            if (!measuring && now - start >= o.warmMs.msecs)
-            {
-                measuring = true;
-                windowStart = now;
-                base = snapshot();
-            }
-            if (measuring && now - windowStart >= o.windowMs.msecs)
-                break;
-            if (measuring && !mhzDone && now - windowStart >= (o.windowMs / 2).msecs)
-            {
-                sampleMhz();
-                mhzDone = true;
-            }
-            ++r;
-            immutable wtStart = atomicLoad(f.Wt);
-            immutable flip1 = nowTicks();
-            atomicStore!(MemoryOrder.rel)(g_flipTicks.v, cast(ulong) flip1);
-            setPhase(phPublish, r);
-            immutable rr = r;
-            if (!waitFor(() {
-                foreach (k; g_producers)
-                    if (atomicLoad!(MemoryOrder.acq)(g_slots[k].doneRound) != rr)
-                        return false;
-                return true;
-            }))
-            {
-                failure = "phase-timeout";
-                break;
-            }
-            immutable pubEnd = nowTicks();
-            target += roundItems;
-            atomicStore!(MemoryOrder.rel)(g_target.v, target);
-            immutable flip2 = nowTicks();
-            atomicStore!(MemoryOrder.rel)(g_flipTicks.v, cast(ulong) flip2);
-            setPhase(phConsume, r);
-            immutable tgt = target;
-            if (!waitFor(() => sumReached(tgt)))
-            {
-                failure = "phase-timeout";
-                break;
-            }
-            immutable conEnd = nowTicks();
-            immutable wtEnd = atomicLoad(f.Wt);
-            if (measuring)
-            {
-                ++rounds;
-                pubNs += ticksToNs(pubEnd - flip1);
-                gateNs += ticksToNs(flip2 - pubEnd);
-                conNs += ticksToNs(conEnd - flip2);
-                maxWords = max(maxWords, wtEnd - wtStart);
-                sumWords += wtEnd - wtStart;
-                scanRound(wtStart, wtEnd, scan);
-            }
+            failure = "phase-timeout";
+            break;
         }
-        if (measuring && base.length)
+        immutable pubEnd = nowTicks();
+        target += roundItems;
+        atomicStore!(MemoryOrder.rel)(g_target.v, target);
+        immutable flip2 = nowTicks();
+        atomicStore!(MemoryOrder.rel)(g_flipTicks.v, cast(ulong) flip2);
+        setPhase(phConsume, r);
+        immutable tgt = target;
+        if (!waitFor(() => sumReached(tgt)))
         {
-            auto end = snapshot();
-            foreach (k; 0 .. n)
-                winItems[k] = end[k] - base[k];
-            windowSecs = (MonoTime.currTime - windowStart).total!"nsecs" / 1e9;
+            failure = "phase-timeout";
+            break;
         }
-        setPhase(failure.length ? phAbort : phFinish);
-        immutable B = cast(double) roundItems;
-        immutable rPub = pubNs ? B * rounds / (pubNs / 1e9) : 0.0;
-        immutable rCon = conNs ? B * rounds / (conNs / 1e9) : 0.0;
-        immutable e2eNs = pubNs + conNs + gateNs;
-        phased["rounds"] = rounds;
-        phased["round_items"] = roundItems;
-        phased["share_per_producer"] = g_share;
-        phased["R_pub"] = rPub;
-        phased["R_con"] = rCon;
-        phased["R_e2e"] = e2eNs ? B * rounds / (e2eNs / 1e9) : 0.0;
-        phased["R_overlap"] = min(rPub, rCon);
-        phased["publish_ns"] = pubNs;
-        phased["consume_ns"] = conNs;
-        phased["gate_ns"] = gateNs;
-        phased["wt_words_per_round_max"] = maxWords;
-        phased["wt_words_per_round_mean"] = rounds ? cast(double) sumWords / rounds : 0.0;
-        phased["round_budget_words"] = budgetWords;
-        phased["poll_interval_ns"] = polls ? cast(double) pollNs / polls : 0.0;
-        scanJ["tables"] = scan.tables;
-        scanJ["items"] = scan.items;
-        scanJ["failed_claims"] = scan.failed;
-        scanJ["failed_per_table"] = scan.tables ? cast(double) scan.failed / scan.tables : 0.0;
-        scanJ["failed_per_1k_items"] = scan.items ? scan.failed * 1000.0 / scan.items : 0.0;
-        scanJ["tprogress_ok"] = scan.progressOk;
-        scanJ["executor_ok"] = scan.executorOk;
+        immutable conEnd = nowTicks();
+        immutable wtEnd = atomicLoad(f.Wt);
+        if (measuring)
+        {
+            ++rounds;
+            pubNs += ticksToNs(pubEnd - flip1);
+            gateNs += ticksToNs(flip2 - pubEnd);
+            conNs += ticksToNs(conEnd - flip2);
+            maxWords = max(maxWords, wtEnd - wtStart);
+            sumWords += wtEnd - wtStart;
+            scanRound(wtStart, wtEnd, scan);
+        }
     }
-
-    foreach (t; threads)
-        t.join();
-    cs.observedEnd = observed();
-
-    // Pin verdict over every thread plus the controller.
-    PinOutcome[] outcomes;
-    ProcessorId[] planned, os, oe;
-    foreach (k; 0 .. n + 1)
+    if (measuring && base.length)
     {
-        outcomes ~= g_slots[k].pin;
-        planned ~= g_threads[k].cpu.id;
-        os ~= g_slots[k].observedStart;
-        oe ~= g_slots[k].observedEnd;
+        auto end = snapshotItems(n);
+        foreach (k; 0 .. n)
+            winItems[k] = end[k] - base[k];
+        windowSecs = (MonoTime.currTime - windowStart).total!"nsecs" / 1e9;
     }
-    auto verdict = pinVerdict(outcomes, planned, os, oe);
+    setPhase(failure.length ? phAbort : phFinish);
+    immutable B = cast(double) roundItems;
+    immutable rPub = pubNs ? B * rounds / (pubNs / 1e9) : 0.0;
+    immutable rCon = conNs ? B * rounds / (conNs / 1e9) : 0.0;
+    immutable e2eNs = pubNs + conNs + gateNs;
+    phased["rounds"] = rounds;
+    phased["round_items"] = roundItems;
+    phased["share_per_producer"] = g_share;
+    phased["R_pub"] = rPub;
+    phased["R_con"] = rCon;
+    phased["R_e2e"] = e2eNs ? B * rounds / (e2eNs / 1e9) : 0.0;
+    phased["R_overlap"] = min(rPub, rCon);
+    phased["publish_ns"] = pubNs;
+    phased["consume_ns"] = conNs;
+    phased["gate_ns"] = gateNs;
+    phased["wt_words_per_round_max"] = maxWords;
+    phased["wt_words_per_round_mean"] = rounds ? cast(double) sumWords / rounds : 0.0;
+    phased["round_budget_words"] = budgetWords;
+    phased["poll_interval_ns"] = polls ? cast(double) pollNs / polls : 0.0;
+    scanJ["tables"] = scan.tables;
+    scanJ["items"] = scan.items;
+    scanJ["failed_claims"] = scan.failed;
+    scanJ["failed_per_table"] = scan.tables ? cast(double) scan.failed / scan.tables : 0.0;
+    scanJ["failed_per_1k_items"] = scan.items ? scan.failed * 1000.0 / scan.items : 0.0;
+    scanJ["tprogress_ok"] = scan.progressOk;
+    scanJ["executor_ok"] = scan.executorOk;
+}
 
-    ulong consumed, produced;
-    foreach (k; g_consumers) consumed += atomicLoad(g_slots[k].items);
-    foreach (k; g_producers) produced += atomicLoad(g_slots[k].items);
-
+void emitThreadMetrics(ref const Opts o, const ulong[] winItems, double windowSecs,
+    ulong consumed, ulong produced, ref JSONValue agg, ref JSONValue phased,
+    ref JSONValue scanJ, ref JSONValue out_)
+{
     JSONValue[] consJ, prodJ;
     double[] cItems, pItems;
     string[] cLocs, pLocs;
@@ -1196,6 +1037,138 @@ void run(ref RolePlan plan, ref JSONValue out_)
         out_["phased"] = phased;
         out_["claim_scan"] = scanJ;
     }
+}
+
+void run(ref RolePlan plan, ref JSONValue out_)
+{
+    auto o = g_opts;
+    g_threads = plan.threads ~ plan.controller;
+    immutable n = plan.threads.length;
+    immutable ctl = n; // controller slot
+    foreach (k, th; plan.threads)
+        (th.role == "consumer" ? g_consumers : g_producers) ~= k;
+    immutable totalC = cast(uint) g_consumers.length;
+    immutable totalP = cast(uint) g_producers.length;
+
+    // GC arrays are only 16-byte aligned; align the slots by hand. Slots
+    // hold no GC pointers.
+    g_slotMem = GC.malloc((n + 1) * Slot.sizeof + Slot.alignof, GC.BlkAttr.NO_SCAN);
+    g_slots = cast(Slot*)((cast(size_t) g_slotMem + Slot.alignof - 1) & ~(Slot.alignof - 1));
+    foreach (k; 0 .. n + 1)
+        g_slots[k] = Slot.init;
+    g_firstCb = new long[][](n + 1);
+    g_lat = new long[][](n + 1);
+
+    void finish(string status, string reason)
+    {
+        out_["status"] = status;
+        out_["reason"] = reason.length ? JSONValue(reason) : JSONValue(null);
+    }
+
+    // Controller: pin, then calibrate the cost chain on its CPU.
+    auto cs = &g_slots[ctl];
+    if (!pinSelf(ctl, plan.controller.cpu.id))
+    {
+        out_["threads"] = threadsJson(n, null);
+        return finish("invalid", "pin-" ~ cs.pin.to!string);
+    }
+    immutable itersPerNs = calibrate();
+    g_costIters = cast(ulong)(costNs(o.cost) * itersPerNs);
+
+    if (totalC == 0 || totalP == 0)
+    {
+        out_["threads"] = threadsJson(n, null);
+        return finish("skipped", "needs-producer-and-consumer");
+    }
+    immutable sq = sqcsOf(totalC);
+    immutable quotaSmall = max(4096UL, tableWords(o.layout, o.batch, sq, o.bodyWords));
+    auto f = AntFarm.create(ringMiB, ringK, totalC, 0, 0, totalP, quotaSmall,
+        DEFAULT_SMALL_TABLE_THRESHOLD);
+    g_farm = f;
+    scope (exit) f.destroy();
+
+    g_hdr = &cbTouch;
+    g_hdrAlt = &cbTouchAlt;
+
+    // Phased round budget: whole batches per producer, with one extra table
+    // header per write as margin for quota splits.
+    immutable budgetWords = cast(ulong)(o.roundFrac * f.Ln);
+    immutable perWrite = tableWords(o.layout, o.batch, sq, o.bodyWords)
+        + tableWords(o.layout, 0, sq, o.bodyWords);
+    g_share = max(1UL, budgetWords / totalP / perWrite) * o.batch;
+    immutable roundItems = g_share * totalP;
+
+    atomicStore(g_phase.v, 0UL);
+    atomicStore(g_ready.v, 0UL);
+    atomicStore(g_target.v, 0UL);
+
+    GC.collect();
+    GC.disable();
+    scope (exit) GC.enable();
+    auto jobs = new Job[n];
+    auto threads = new Thread[n];
+    foreach (k; 0 .. n)
+    {
+        jobs[k] = new Job(k);
+        threads[k] = new Thread(&jobs[k].run);
+        threads[k].start();
+    }
+
+    string failure;
+    immutable setupDeadline = MonoTime.currTime + 5.seconds;
+    while (atomicLoad!(MemoryOrder.acq)(g_ready.v) < n)
+    {
+        if (MonoTime.currTime > setupDeadline) { failure = "setup-timeout"; break; }
+        Thread.yield();
+    }
+    if (!failure.length)
+        foreach (k; 0 .. n)
+        {
+            if (g_slots[k].pin != PinOutcome.pinned)
+                failure = "pin-" ~ g_slots[k].pin.to!string;
+            else if (g_slots[k].setupFailed)
+                failure = g_threads[k].role == "consumer" ? "subscribe-failed" : "register-failed";
+            if (failure.length) break;
+        }
+    // A setup failure leaves threads unpinned or unobserved, which the pin
+    // verdict would report as a mismatch; the setup reason is the cause.
+    immutable setupFailure = failure;
+    immutable cf = atomicLoad(f.Cf);
+
+    JSONValue agg, phased, scanJ;
+    ulong[] winItems = new ulong[n];
+    double windowSecs = 0;
+    JSONValue[] mhz = new JSONValue[n + 1];
+    mhz[] = JSONValue(null);
+
+    if (failure.length)
+        setPhase(phAbort);
+    else if (o.mode == Mode.stream)
+        runStreamMode(o, n, winItems, windowSecs, mhz, agg, failure);
+    else
+        runPhasedMode(o, f, n, roundItems, budgetWords, winItems, windowSecs, mhz, phased, scanJ, failure);
+
+    foreach (t; threads)
+        t.join();
+    cs.observedEnd = observedProcessor(*g_snap);
+
+    // Pin verdict over every thread plus the controller.
+    PinOutcome[] outcomes;
+    ProcessorId[] planned, os, oe;
+    foreach (k; 0 .. n + 1)
+    {
+        outcomes ~= g_slots[k].pin;
+        planned ~= g_threads[k].cpu.id;
+        os ~= g_slots[k].observedStart;
+        oe ~= g_slots[k].observedEnd;
+    }
+    auto verdict = pinVerdict(outcomes, planned, os, oe);
+
+    ulong consumed, produced;
+    foreach (k; g_consumers) consumed += atomicLoad(g_slots[k].items);
+    foreach (k; g_producers) produced += atomicLoad(g_slots[k].items);
+
+    emitThreadMetrics(o, winItems, windowSecs, consumed, produced, agg, phased, scanJ, out_);
 
     out_["config"]["cost_iters"] = g_costIters;
     out_["config"]["iters_per_ns"] = itersPerNs;

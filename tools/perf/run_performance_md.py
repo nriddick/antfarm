@@ -33,193 +33,26 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-PERFTEST = ROOT / "tools/perf"
-MIMALLOC = ROOT / "tests/actors/.build/mimalloc-v3.7.0/libmimalloc.a"
-if os.name == "nt":
-    MIMALLOC = ROOT / "tests/actors/.build/mimalloc-v3.7.0-windows-release/lib/mimalloc.lib"
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+import _perf_common as _common  # noqa: E402
+
+ROOT = _common.ROOT
+PERFTEST = _common.PERFTEST
+MIMALLOC = _common.mimalloc_archive()
 
 
 # ---------------------------------------------------------------- parsing
 
-
-def _num(s: str) -> float:
-    return float(s)
-
-
-def parse_throughput(out: str) -> dict:
-    """First successful throughput/dual row."""
-    row = re.compile(
-        r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+"
-        r"([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s*$"
-    )
-    for line in out.splitlines():
-        m = row.match(line)
-        if m:
-            return {
-                "k": int(m[1]), "nc": int(m[2]), "nb_or_nd": int(m[3]),
-                "ns": int(m[4]), "body": int(m[5]), "batch": int(m[6]),
-                "n": int(m[7]), "sec": _num(m[8]), "Mpps": _num(m[9]),
-                "MiB_s": _num(m[10]), "stalls": int(m[11]),
-                "metric": _num(m[9]),
-            }
-    raise ValueError("no throughput row")
-
-
-def parse_dual(out: str) -> dict:
-    """First successful dual-role row."""
-    row = re.compile(
-        r"^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+"
-        r"([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(\d+)\s*$"
-    )
-    for line in out.splitlines():
-        m = row.match(line)
-        if m:
-            return {
-                "k": int(m[1]), "nd": int(m[2]), "tier": m[3], "body": int(m[4]),
-                "batch": int(m[5]), "consume": int(m[6]), "n": int(m[7]),
-                "sec": _num(m[8]), "Mpps": _num(m[9]), "MiB_s": _num(m[10]),
-                "stalls": int(m[11]), "metric": _num(m[9]),
-            }
-    raise ValueError("no dual row")
-
-
-def parse_churn(out: str) -> dict:
-    d: dict = {}
-    m = re.search(r"Mactor_cycles/s=([\d.]+)", out)
-    if m:
-        d["Mactor_cycles_s"] = _num(m[1])
-    m = re.search(r"Mselected_callbacks/s=([\d.]+)", out)
-    if m:
-        d["Mselected_callbacks_s"] = _num(m[1])
-    m = re.search(r"ns/actor_cycle=([\d.]+)", out)
-    if m:
-        d["ns_per_cycle"] = _num(m[1])
-    m = re.search(r"ns/wave=([\d.]+)", out)
-    if m:
-        d["ns_per_wave"] = _num(m[1])
-    m = re.search(r"dispatched_fraction=([\d.]+)", out)
-    if m:
-        d["dispatched_fraction"] = _num(m[1])
-    m = re.search(r"cross_thread_frees=(\d+)", out)
-    if m:
-        d["cross_thread_frees"] = int(m[1])
-    m = re.search(r"cross_thread_free_bytes=(\d+)", out)
-    if m:
-        d["cross_thread_free_bytes"] = int(m[1])
-    m = re.search(r"root_hint=(\S+) root_cost_hint=(\d+) root_hint_table=(\d+) root_hint_claims=(\d+)", out)
-    if m:
-        d["root_cost_hint"] = int(m[2])
-        d["root_hint_table"] = int(m[3])
-        d["root_hint_claims"] = int(m[4])
-    m = re.search(r"peak_rss_kib=(\d+)", out)
-    if m:
-        d["peak_rss_kib"] = int(m[1])
-    if "Mactor_cycles_s" in d:
-        d["metric"] = d["Mactor_cycles_s"]
-    elif "Mselected_callbacks_s" in d:
-        d["metric"] = d["Mselected_callbacks_s"]
-    else:
-        raise ValueError("no churn metric")
-    return d
-
-
-def parse_ready(out: str) -> dict:
-    m = re.search(r"Mactor/s=([\d.]+)", out)
-    if not m:
-        raise ValueError("no actor_ready metric")
-    return {"Mactor_s": _num(m[1]), "metric": _num(m[1])}
-
-
-def parse_scaling(out: str) -> dict:
-    m = re.search(r"ms=([\d.]+)", out)
-    if not m:
-        raise ValueError("no scaling metric")
-    return {"ms": _num(m[1]), "metric": _num(m[1])}
-
-
-def parse_tail(out: str) -> dict:
-    """All scene rows -> list of dicts; metric is p99 in ns."""
-    rows = []
-    pat = re.compile(
-        r"^\s*(idle|mid-drain|burst|near-full)\s+(\d+)\s+(\d+)\s+(\S+)\s+"
-        r"(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)"
-    )
-    for line in out.splitlines():
-        m = pat.match(line)
-        if not m:
-            continue
-        rows.append({
-            "scene": m[1], "nc": int(m[2]), "tlen": int(m[3]), "spin": m[4],
-            "n": m[5], "p50_ns": _parse_tail_ns(m[6]), "p99_ns": _parse_tail_ns(m[7]),
-            "p999_ns": _parse_tail_ns(m[8]), "max_ns": _parse_tail_ns(m[9]),
-            "miss": int(m[10]), "zero": int(m[11]),
-        })
-    if not rows:
-        raise ValueError("no tail rows")
-    prim = next((r for r in rows if r["scene"] == "mid-drain" and r["tlen"] == 256
-                 and r["spin"] == "1us"), rows[0])
-    return {"rows": rows, "metric": prim["p99_ns"]}
-
-
-def _parse_tail_ns(text: str):
-    if text in ("-", ""):
-        return None
-    m = re.match(r"([\d.]+)(ns|us|ms)", text)
-    if not m:
-        return None
-    v = float(m[1])
-    return v * {"ns": 1.0, "us": 1e3, "ms": 1e6}[m[2]]
-
-
-def parse_fiber(out: str) -> dict:
-    d = {}
-    for label, pat in (
-        ("create_fibers_s", r"^create:\s+\d+ fibers in [\d.]+ s: ([\d.]+) fibers/s"),
-        ("run_fibers_s", r"^run\s*:\s+\d+ fibers in [\d.]+ s: ([\d.]+) fibers/s"),
-        ("warm_run_fibers_s", r"^run\s+\(warm pool\):\s+\d+ fibers in [\d.]+ s: ([\d.]+) fibers/s"),
-    ):
-        m = re.search(pat, out, re.M)
-        if m:
-            d[label] = _num(m[1])
-    for label, suffix in (("total_fibers_s", ""), ("warm_total_fibers_s", r"\s+\(warm pool\)")):
-        total_prefix = r"^total" + suffix + r"\s*:"
-        total = re.search(total_prefix + r"\s+(\d+) fibers in ([\d.]+) s:", out, re.M)
-        # The single-thread harness still prints a rate-only total. Derive its
-        # full burst from the counted create/run phases below. Do not accept
-        # that shorthand in the multithread harness, where explicit totals
-        # are authoritative and a malformed total must remain an error.
-        rate_only_st = not re.search(r"^workers:", out, re.M) and re.search(
-            total_prefix + r"\s+\d+(?:\.\d+)? fibers/s\s*$", out, re.M)
-        if re.search(total_prefix, out, re.M) and not rate_only_st:
-            if not total:
-                raise ValueError("invalid fiber burst timing/count")
-            count, seconds = int(total[1]), float(total[2])
-            stage_counts = re.findall(r"^(?:create|run)" + suffix + r"\s*:\s+(\d+) fibers", out, re.M)
-            if count <= 0 or seconds <= 0 or any(int(n) != count for n in stage_counts):
-                raise ValueError("invalid fiber burst timing/count")
-            d[label] = count / seconds
-            continue
-        # Compatibility with older logs that printed both numeric phases.
-        stages = [re.search(r"^" + stage + suffix + r"\s*:\s+(\d+) fibers in ([\d.]+) s:", out, re.M)
-                  for stage in ("create", "run")]
-        if all(stages):
-            create, run = stages
-            count = int(create[1])
-            seconds = float(create[2]) + float(run[2])
-            if count <= 0 or count != int(run[1]) or seconds <= 0:
-                raise ValueError("invalid fiber burst timing/count")
-            d[label] = count / seconds
-    if re.search(r"^workers:", out, re.M):
-        # MT workers can drain during spawn. N / residual drain time overstates
-        # throughput; prefer the measured full burst, even without a drain rate.
-        if "total_fibers_s" not in d or "warm_total_fibers_s" not in d:
-            raise ValueError("no complete multithread fiber burst timings")
-        return d | {"metric": d["total_fibers_s"], "metric_kind": "spawn_and_drain"}
-    if "run_fibers_s" not in d:
-        raise ValueError("no fiber metric")
-    return d | {"metric": d["run_fibers_s"], "metric_kind": "drain"}
-
+parse_throughput = _common.parse_throughput
+parse_dual = _common.parse_dual
+parse_churn = _common.parse_churn
+parse_ready = _common.parse_ready
+parse_scaling = _common.parse_scaling
+parse_tail = _common.parse_tail
+parse_fiber = _common.parse_fiber
+_parse_tail_ns = _common._parse_tail_ns
 
 PARSERS = {
     "throughput": parse_throughput,
@@ -246,28 +79,7 @@ def cpus_for(consumers):
 
 
 def cpu_order(sys_root=Path("/sys")):
-    """Logical CPUs in placement order: one last-level-cache group at a time,
-    its cores (one CPU each) before its SMT siblings. Falls back to numeric
-    order where sysfs is unavailable (Windows, containers without sysfs)."""
-    count = os.cpu_count() or 1
-    base = sys_root / "devices/system/cpu"
-    groups, cores, seen = {}, {}, set()
-    try:
-        for cpu in range(count):
-            topo = base / f"cpu{cpu}/topology"
-            core = (topo / "core_id").read_text().strip()
-            llc_path = base / f"cpu{cpu}/cache/index3/shared_cpu_list"
-            llc = llc_path.read_text().strip() if llc_path.exists() else "all"
-            groups.setdefault(llc, []).append(cpu)
-            cores.setdefault((llc, core), []).append(cpu)
-    except OSError:
-        return list(range(count))
-    order = []
-    for llc in sorted(groups, key=lambda key: min(groups[key])):
-        members = sorted(groups[llc])
-        primaries = sorted(min(cpus) for (g, _), cpus in cores.items() if g == llc)
-        order += primaries + [cpu for cpu in members if cpu not in primaries]
-    return order if len(order) == count else list(range(count))
+    return _common.cpu_order(sys_root, os_mod=os)
 
 
 def pins_for(threads, order):
@@ -276,7 +88,7 @@ def pins_for(threads, order):
 
 
 def benchmark_path(name):
-    return str(PERFTEST / (name + ".exe" if os.name == "nt" else name))
+    return str(_common.executable_path(PERFTEST, name, is_windows=(os.name == "nt")))
 
 
 def churn(section, name, mode, consumers, *, actors=16384, seconds=3, batch=256,
@@ -522,45 +334,17 @@ ALL_SECTIONS = ["host", "headline", "tail", "farm_consumers", "farm_chunk_batch"
 
 
 def _loadavg():
-    try:
-        return Path("/proc/loadavg").read_text().split()[0]
-    except OSError:
-        return None
+    text = _common.read_text("/proc/loadavg")
+    return text.split()[0] if text else None
 
 
-def _as_text(value):
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
+_as_text = _common.as_text
 
 
 def kill_process_group(proc):
     """Terminate the child's process tree and reap the leader."""
-    if os.name == "nt":
-        if proc.poll() is not None:
-            return
-        result = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                                capture_output=True, text=True, timeout=15)
-        if result.returncode != 0 and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
-            raise RuntimeError("taskkill could not terminate the process tree: " + result.stderr.strip())
-        proc.wait(timeout=5)
-        return
-    for sig, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
-        try:
-            os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=wait)
-        except subprocess.TimeoutExpired:
-            if sig == signal.SIGKILL:
-                raise
-        # The leader exiting does not imply its descendants exited. Always
-        # send KILL to the remaining group, including an already-exited leader.
+    return _common.kill_process_group(
+        proc, strict_windows=True, os_mod=os, subprocess_mod=subprocess)
 
 
 def _interrupt_handler(signum, frame):
@@ -589,23 +373,11 @@ _CURRENT_PROC = {"proc": None}
 
 def run_cmd(cmd, cwd, env, timeout):
     """Run one benchmark in its own session. Returns (stdout, stderr, rc)."""
-    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, env=env,
-                            start_new_session=True)
-    _CURRENT_PROC["proc"] = proc
-    try:
-        try:
-            out, err = proc.communicate(timeout=timeout)
-            return _as_text(out), _as_text(err), proc.returncode
-        except subprocess.TimeoutExpired:
-            kill_process_group(proc)
-            try:
-                out, err = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                out, err = b"", b""
-            return _as_text(out), _as_text(err), "timeout"
-    finally:
-        _CURRENT_PROC["proc"] = None
+    return _common.run_cmd(
+        cmd, cwd=cwd, env=env, timeout=timeout,
+        on_proc=lambda p: _CURRENT_PROC.__setitem__("proc", p),
+        popen_fn=subprocess.Popen, kill_fn=kill_process_group,
+    )
 
 
 def parser_for(cmd):
@@ -629,12 +401,7 @@ def cell_is_cached(prev, cell, runs):
             and prev.get("env", {}) == cell["env"])
 
 
-def _stats(values):
-    if not values:
-        return None
-    return {"median": statistics.median(values), "min": min(values), "max": max(values),
-            "stddev": statistics.stdev(values) if len(values) > 1 else 0.0,
-            "n": len(values)}
+_stats = _common.sample_stats
 
 
 def field_stats(parsed, fields):
@@ -705,32 +472,8 @@ def _topmost_missing(path):
     return missing[-1] if missing else None
 
 
-def _format_cpu_list(cpus):
-    """Compact sysfs CPU list: [0, 1, 2, 8] -> "0-2,8"."""
-    out = []
-    start = prev = None
-    for cpu in sorted(set(cpus)):
-        if start is None:
-            start = prev = cpu
-        elif cpu == prev + 1:
-            prev = cpu
-        else:
-            out.append(f"{start}-{prev}" if start != prev else str(start))
-            start = prev = cpu
-    if start is not None:
-        out.append(f"{start}-{prev}" if start != prev else str(start))
-    return ",".join(out)
-
-
-def _parse_cpuinfo(text):
-    procs = []
-    for block in text.strip().split("\n\n"):
-        fields = {k.strip(): v.strip()
-                  for line in block.splitlines() if ":" in line
-                  for k, v in [line.split(":", 1)]}
-        if "processor" in fields:
-            procs.append(fields)
-    return procs
+_format_cpu_list = _common.format_cpu_list
+_parse_cpuinfo = _common.parse_cpuinfo
 
 
 def fake_topology_plan(sys_root=None, cpuinfo=None, l3_groups=None):
@@ -893,12 +636,7 @@ def requested_runs(args, cell):
 
 
 def host_metadata():
-    def read(p):
-        try:
-            return Path(p).read_text().strip()
-        except OSError:
-            return None
-
+    read = _common.read_text
     ldc = subprocess.run(["ldc2", "--version"], capture_output=True, text=True).stdout.splitlines()
     dmd = subprocess.run(["dmd", "--version"], capture_output=True, text=True).stdout.splitlines()
     cpuinfo = read("/proc/cpuinfo") or ""
@@ -914,8 +652,7 @@ def host_metadata():
         "thp_enabled": read("/sys/kernel/mm/transparent_hugepage/enabled"),
         "compilers": {"ldc2": ldc[:2], "dmd": dmd[:2]},
         "mimalloc_archive": str(MIMALLOC),
-        "mimalloc_sha256": hashlib.sha256(MIMALLOC.read_bytes()).hexdigest()
-        if MIMALLOC.exists() else None,
+        "mimalloc_sha256": _common.sha256_file(MIMALLOC) if MIMALLOC.exists() else None,
         "git_rev": subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
                                   capture_output=True, text=True).stdout.strip(),
         "git_status": subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"],
@@ -1026,7 +763,7 @@ def write_markdown(results, args, path):
 
 
 def file_hash(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return _common.sha256_file(path)
 
 
 def source_identity(output_dir):
@@ -1101,10 +838,8 @@ def prepare_manifest(args, sections, meta):
             raise ValueError("benchmark executable changed; use a fresh output directory")
     else:
         # Exclusive creation: never replace provenance for an earlier run.
-        with path.open("x") as out:
-            out.write(json.dumps(manifest, indent=2) + "\n")
-        with (args.out / "metadata.json").open("x") as out:
-            out.write(json.dumps(meta, indent=2) + "\n")
+        _common.write_json(path, manifest, exclusive=True)
+        _common.write_json(args.out / "metadata.json", meta, exclusive=True)
     return manifest
 
 
@@ -1170,7 +905,7 @@ def main(argv=None):
     by_key = {(r["section"], r["name"]): r for r in results}
 
     def flush():
-        summary_path.write_text(json.dumps(results, indent=2) + "\n")
+        _common.write_json(summary_path, results)
 
     previous_signals = install_signal_handlers()
     created = None
