@@ -90,11 +90,16 @@ class Checks:
         self.run([*cmd, "--compiler=" + self.compiler, "--arch=x86_64",
                   "--combined", "--nodeps", *options])
 
-    def build_run(self, name, sources, versions=(), arguments=()):
+    def build_run(self, name, entry, versions=(), arguments=(), includes=()):
         binary = BUILD / (name + "_" + self.compiler + ".exe")
-        self.run([self.compiler, *self.flags, "-I.",
+        objdir = BUILD / (name + "_obj_" + self.compiler)
+        entry_path = Path(entry)
+        inc = ["-I.", *(f"-I{d}" for d in includes)]
+        if entry_path.parent != Path("."):
+            inc.append("-I" + str(entry_path.parent))
+        self.run([self.compiler, *self.flags, "-i", *inc,
                   *(self.version_flag + version for version in versions),
-                  *sources, "-of=" + str(binary)])
+                  entry, "-of=" + str(binary), "-od=" + str(objdir)])
         self.run([binary, *arguments])
 
     def packages(self):
@@ -120,12 +125,10 @@ class Checks:
         for name, versions in (("farm_ordering", ("AntfarmWriteAuditHooks",)),
                                ("subscription_live", ("AntfarmWriteAuditHooks",)),
                                ("leaf_reuse", ())):
-            self.build_run(name, ["tests/farm/" + name + ".d",
-                                 "antfarm/package.d", "antfarm/allocation.d"], versions)
+            self.build_run(name, "tests/farm/" + name + ".d", versions)
 
     def ring(self):
-        self.build_run("ring_test", ["tests/ring/ring_test.d", "antfarm/ring.d",
-                                     "antfarm/allocation.d"], ("AntfarmRingTestHooks",))
+        self.build_run("ring_test", "tests/ring/ring_test.d", ("AntfarmRingTestHooks",))
 
     def ant_uv(self):
         # The layout oracle is C against the real uv.h; libuv's own headers
@@ -144,7 +147,7 @@ class Checks:
                 ("read_files", ["ant_uv/examples/read_files.d"], ("README.md", "ant_uv/README.md"), ()),
                 ("load_assets", ["ant_uv/examples/load_assets.d"], (), ())):
             binary = BUILD / (name + "_" + self.compiler + ".exe")
-            self.run([self.compiler, *self.flags, *extra, "-i", "-I.", "-Ithreadpool/source",
+            self.run([self.compiler, *self.flags, *extra, "-i", "-I.", "-Itests/ant_uv", "-Ithreadpool/source",
                       "-Iant_fibers/source", "-Iant_uv/source", "-Iforkjoin/source", *sources,
                       libuv / "lib/uv.lib",
                       "-of=" + str(binary), "-od=" + str(BUILD / (name + "_obj_" + self.compiler))])
@@ -153,31 +156,22 @@ class Checks:
     def review(self):
         self.run([sys.executable, "-B", "tests/farm/run_parallel.py",
                   "--compiler", self.compiler])
-        common = ["tests/farm/torture_common.d", "antfarm/package.d",
-                  "antfarm/allocation.d", "antfarm/templates.d"]
-        self.build_run("torture", ["tests/farm/torture_tests.d", *common])
-        self.build_run("sweep_cursor", ["tests/farm/sweep_cursor.d", *common],
-                       ("AntfarmSweepStats",))
+        self.build_run("torture", "tests/farm/torture_tests.d")
+        self.build_run("sweep_cursor", "tests/farm/sweep_cursor.d", ("AntfarmSweepStats",))
         if not self.args.quick:
-            self.build_run("t19", ["tests/farm/t19_flood_lap.d", *common])
-            self.build_run("concurrent_create", ["tests/farm/concurrent_create.d",
-                                                 "antfarm/package.d", "antfarm/allocation.d"])
+            self.build_run("t19", "tests/farm/t19_flood_lap.d")
+            self.build_run("concurrent_create", "tests/farm/concurrent_create.d")
 
     def actors(self):
-        self.build_run("actors", ["tests/actors/actors_torture.d", "antfarm/package.d",
-                                  "antfarm/allocation.d", "antfarm/templates.d",
-                                  "antfarm/actors/package.d", "antfarm/actors/actor.d", "antfarm/actors/wave.d",
-                                  "antfarm/actors/private_actor.d", "antfarm/actors/mimalloc.d"],
+        self.build_run("actors", "tests/actors/actors_torture.d",
                        ("AntfarmActorTestHooks", "AntfarmMimallocV3", "AntfarmMimallocStub"))
 
     def private(self):
-        sources = ["antfarm/package.d", "antfarm/allocation.d", "antfarm/actors/actor.d",
-                   "antfarm/actors/wave.d", "antfarm/actors/private_actor.d"]
-        self.build_run("private", ["tests/private/main.d", *sources],
+        self.build_run("private", "tests/private/main.d",
                        ("AntfarmWriteAuditHooks", "AntfarmActorTestHooks"))
         self.run([sys.executable, "-B", "tests/private/extract_doc_examples.py"])
         for source in sorted((ROOT / "tests/private/.doc-examples").glob("private_doc_*.d")):
-            self.build_run(source.stem, [source, *sources])
+            self.build_run(source.stem, source)
 
     def examples(self):
         self.run([sys.executable, "-B", "examples/run_examples.py", "--compiler", self.compiler])

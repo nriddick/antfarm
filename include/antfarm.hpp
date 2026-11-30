@@ -38,6 +38,27 @@ public:
     }
     af_farm *get() const noexcept { return p_ ? p_->value : nullptr; }
 };
+template <typename T, void (*Release)(af_farm *, T *)>
+class farm_owned {
+    farm_ref farm_;
+    T *value_ = nullptr;
+public:
+    farm_owned() noexcept = default;
+    ~farm_owned() { reset(); }
+    farm_owned(const farm_owned &) = delete;
+    farm_owned &operator=(const farm_owned &) = delete;
+    farm_owned(farm_owned &&o) noexcept : farm_(std::move(o.farm_)), value_(o.value_) { o.value_ = nullptr; }
+    farm_owned &operator=(farm_owned &&o) noexcept {
+        if (this != &o) { reset(); farm_ = std::move(o.farm_); value_ = o.value_; o.value_ = nullptr; }
+        return *this;
+    }
+    void reset() noexcept { if (value_) { Release(farm_.get(), value_); value_ = nullptr; } }
+    void assign(const farm_ref &f, T *p) noexcept { farm_ = f; value_ = p; }
+    af_farm *farm() const noexcept { return farm_.get(); }
+    T *get() const noexcept { return value_; }
+};
+inline void release_token(af_farm *f, af_token *p) noexcept { af_unregister_producer(f, p); }
+inline void release_view(af_farm *, af_view *p) noexcept { af_unsubscribe(p); af_view_destroy(p); }
 }
 
 #if ANTFARM_CPP_EXCEPTIONS
@@ -97,74 +118,60 @@ public:
     af_farm *get() const noexcept { return value_.get(); }
 };
 class producer {
-    detail::farm_ref farm_;
-    af_token *value_ = nullptr;
-    void reset() noexcept { if (value_) af_unregister_producer(farm_.get(), value_); value_ = nullptr; }
+    detail::farm_owned<af_token, detail::release_token> owned_;
 public:
     producer() noexcept = default;
     static af_status create(producer &out, const farm &f, af_tier tier = AF_SMALL) noexcept {
-        if (out.value_) return AF_BUSY;
+        if (out.get()) return AF_BUSY;
         af_token *p = nullptr;
         const af_status s = af_register_producer(f.get(), tier, &p);
         if (s != AF_OK) return s;
-        out.farm_ = f.value_; out.value_ = p;
+        out.owned_.assign(f.value_, p);
         return AF_OK;
     }
     // Defined only with exceptions; calling make without them is a link error.
     // Keep the class identical across build modes; use create in either mode.
     static producer make(const farm &f, af_tier tier = AF_SMALL);
-    ~producer() { reset(); }
     producer(const producer &) = delete;
     producer &operator=(const producer &) = delete;
-    producer(producer &&p) noexcept : farm_(std::move(p.farm_)), value_(p.value_) { p.value_ = nullptr; }
-    producer &operator=(producer &&p) noexcept {
-        if (this != &p) { reset(); farm_ = std::move(p.farm_); value_ = p.value_; p.value_ = nullptr; }
-        return *this;
-    }
-    af_token *get() const noexcept { return value_; }
+    producer(producer &&) noexcept = default;
+    producer &operator=(producer &&) noexcept = default;
+    af_token *get() const noexcept { return owned_.get(); }
     size_t write(const af_entry *p, size_t n, uint32_t cost = AF_DEFAULT_COST,
                  const af_completion_hook *hook = nullptr) noexcept {
-        return af_write(farm_.get(), p, n, value_, cost, hook);
+        return af_write(owned_.farm(), p, n, get(), cost, hook);
     }
     size_t write(af_callback call, const af_body *p, size_t n, uint32_t cost = AF_DEFAULT_COST,
                  const af_completion_hook *hook = nullptr) noexcept {
-        return af_write_bodies(farm_.get(), call, p, n, value_, cost, hook);
+        return af_write_bodies(owned_.farm(), call, p, n, get(), cost, hook);
     }
     size_t write_fixed(af_callback call, const uint64_t *p, size_t width, size_t n,
                        uint32_t cost = AF_DEFAULT_COST, const af_completion_hook *hook = nullptr) noexcept {
-        return af_write_fixed(farm_.get(), call, p, width, n, value_, cost, hook);
+        return af_write_fixed(owned_.farm(), call, p, width, n, get(), cost, hook);
     }
 };
 class consumer {
-    detail::farm_ref farm_;
-    af_view *value_ = nullptr;
-    void reset() noexcept {
-        if (value_) { af_unsubscribe(value_); af_view_destroy(value_); value_ = nullptr; }
-    }
+    detail::farm_owned<af_view, detail::release_view> owned_;
 public:
     consumer() noexcept = default;
     // af_subscribe retries the transient frontier race itself.
     static af_status create(consumer &out, const farm &f) noexcept {
-        if (out.value_) return AF_BUSY;
+        if (out.get()) return AF_BUSY;
         if (!f.get()) return AF_INVALID;
         af_view *p = nullptr;
         af_status s = af_view_create(&p);
         if (s != AF_OK) return s;
         s = af_subscribe(p, f.get());
         if (s != AF_OK) { af_view_destroy(p); return s; }
-        out.farm_ = f.value_; out.value_ = p;
+        out.owned_.assign(f.value_, p);
         return AF_OK;
     }
-    ~consumer() { reset(); }
     consumer(const consumer &) = delete;
     consumer &operator=(const consumer &) = delete;
-    consumer(consumer &&v) noexcept : farm_(std::move(v.farm_)), value_(v.value_) { v.value_ = nullptr; }
-    consumer &operator=(consumer &&v) noexcept {
-        if (this != &v) { reset(); farm_ = std::move(v.farm_); value_ = v.value_; v.value_ = nullptr; }
-        return *this;
-    }
-    af_view *get() const noexcept { return value_; }
-    bool poll() noexcept { return af_consume_next(value_) != 0; }
+    consumer(consumer &&) noexcept = default;
+    consumer &operator=(consumer &&) noexcept = default;
+    af_view *get() const noexcept { return owned_.get(); }
+    bool poll() noexcept { return af_consume_next(get()) != 0; }
 };
 #if ANTFARM_CPP_EXCEPTIONS
 inline farm farm::make(const af_options *options) {

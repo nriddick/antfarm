@@ -2,7 +2,8 @@
 module antfarm.actors.private_cabi;
 import antfarm : fatal, inFarmCallback, rootCostHintAuto;
 import antfarm.c.core;
-import antfarm.actors.cabi : af_actor_allocator, AF_ACTOR_INITIALIZER_FAILED;
+import antfarm.actors.cabi : af_actor_allocator, AF_ACTOR_INITIALIZER_FAILED,
+    cAllocatorAlloc, cAllocatorFree, makeCActorAllocator;
 import antfarm.actors.actor : ActorAllocator;
 import antfarm.actors.private_actor;
 import core.atomic : atomicOp;
@@ -69,22 +70,7 @@ private bool geometry(size_t bytes, size_t alignment) nothrow @nogc
 { return bytes != 0 && alignment != 0 && (alignment & (alignment - 1)) == 0 && bytes <= size_t.max - (alignment - 1); }
 private ErasedStateLayout layout(const af_private_state_options s) nothrow @nogc @system
 { return ErasedStateLayout(s.bytes, s.alignment, (s.bytes + s.alignment - 1) & ~(s.alignment - 1), s.destroy, cast(void*) s.destroy_user); }
-private void* allocate(void* context, size_t bytes, size_t alignment) nothrow @nogc @system
-{
-    auto p = cast(af_private_roots*) context;
-    auto memory = p.allocator.allocate !is null
-        ? p.allocator.allocate(p.allocator.context, bytes, alignment)
-        : ActorAllocator.cRuntime().allocate(null, bytes, alignment);
-    if (memory !is null && cast(size_t) memory % alignment)
-        fatal("C ABI private allocator returned misaligned storage");
-    return memory;
-}
-private void deallocate(void* context, void* memory, size_t bytes, size_t alignment) nothrow @nogc @system
-{
-    auto p = cast(af_private_roots*) context;
-    if (p.allocator.deallocate !is null) p.allocator.deallocate(p.allocator.context, memory, bytes, alignment);
-    else ActorAllocator.cRuntime().deallocate(null, memory, bytes, alignment);
-}
+private enum privateMisalignMsg = "C ABI private allocator returned misaligned storage";
 private void enter(af_private_roots* p) nothrow @nogc @system
 {
     if (p is null) fatal("C ABI null private root park");
@@ -167,23 +153,20 @@ uint af_private_roots_create(af_farm* farm, const(af_private_root_options)* o,
     // An over-cap slab fails like the child cohort form, before any allocation.
     if (slab && o.capacity * layout(o.state).stride > o.slab_byte_limit)
         return setError(AF_ALLOCATION_FAILED, "private root slab byte limit exceeded");
-    auto p = cast(af_private_roots*) (a is null
-        ? ActorAllocator.cRuntime().allocate(null, af_private_roots.sizeof, af_private_roots.alignof)
-        : a.allocate(cast(void*) a.context, af_private_roots.sizeof, af_private_roots.alignof));
+    auto p = cast(af_private_roots*) cAllocatorAlloc!privateMisalignMsg(
+        a, af_private_roots.sizeof, af_private_roots.alignof);
     if (p is null) return setError(AF_ALLOCATION_FAILED, "private park handle allocation failed");
-    if (cast(size_t) p % af_private_roots.alignof) fatal("C ABI private allocator returned misaligned storage");
     *p = af_private_roots.init;
     if (a !is null) p.allocator = af_actor_allocator(cast(void*) a.context, a.allocate, a.deallocate);
     p.entered = true; p.farm = farm; p.tracking = o.tracking != 0;
-    auto allocator = ActorAllocator(p, &allocate, &deallocate);
+    auto allocator = makeCActorAllocator!privateMisalignMsg(&p.allocator);
     p.impl = erasedRootCreate(farm.impl, o.capacity, PrivateRootOptions(o.batch_limit, allocator, p.tracking),
         layout(o.state), o.step, cast(void*) o.user, o.reclamation != 0, slab);
     if (p.impl is null)
     {
         // Snapshot before freeing the bridge that owns the allocator vtable.
         auto saved = p.allocator;
-        if (saved.deallocate !is null) saved.deallocate(saved.context, p, af_private_roots.sizeof, af_private_roots.alignof);
-        else ActorAllocator.cRuntime().deallocate(null, p, af_private_roots.sizeof, af_private_roots.alignof);
+        cAllocatorFree(&saved, p, af_private_roots.sizeof, af_private_roots.alignof);
         return setError(AF_ALLOCATION_FAILED, "private park allocation failed");
     }
     p.entered = false;
@@ -216,8 +199,7 @@ extern(D) package(antfarm) void destroyPark(af_private_roots* p) nothrow @nogc @
     p.impl.destroy();
     auto farm = p.farm;
     auto saved = p.allocator;
-    if (saved.deallocate !is null) saved.deallocate(saved.context, p, af_private_roots.sizeof, af_private_roots.alignof);
-    else ActorAllocator.cRuntime().deallocate(null, p, af_private_roots.sizeof, af_private_roots.alignof);
+    cAllocatorFree(&saved, p, af_private_roots.sizeof, af_private_roots.alignof);
     atomicOp!"-="(farm.privateParks, 1UL);
 }
 af_private_pump_count af_private_roots_pump(af_private_roots* p, af_token* token, size_t limit, uint cost)

@@ -541,9 +541,6 @@ static void final_access(void) {
     retire(&x, &receiver, AF_ACTOR_DRAIN); retire(&x, &sender, AF_ACTOR_DRAIN); teardown(&x);
 }
 #endif
-static void fatal_notice(const char *s, size_t n, void *p) {
-    (void)p; fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)n, s); fflush(stderr);
-}
 static void bad_failure(void *user, void *memory, size_t n, af_actor_context *ctx) {
     (void)user; (void)memory; (void)n; af_actor_message_fail(af_actor_pop(ctx), 0x1000000);
 }
@@ -551,7 +548,7 @@ static void *misaligned(void *ctx, size_t bytes, size_t alignment) {
     (void)ctx; (void)alignment; return (char *)malloc(bytes + 1) + 1;
 }
 static void death(const char *name) {
-    af_set_fatal_handler(fatal_notice, NULL);
+    af_set_fatal_handler(af_test_fatal_observer, NULL);
     fixture x = setup(1, NULL); state s = {0}; report r = {0}; r.alignment = 8;
     af_actor_owner o = {0}; af_actor_handle h; af_actor_message storage, *m = &storage;
     const af_actor_kind *kind = test_kind(x.runtime, sizeof s, 8,

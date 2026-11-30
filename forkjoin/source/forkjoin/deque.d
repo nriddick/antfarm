@@ -15,6 +15,7 @@ module forkjoin.deque;
 
 import core.atomic;
 import core.stdc.string : memset;
+import antfarm : fatal;
 import antfarm.allocation : allocateAligned64, freeAligned64;
 import forkjoin.node : Node;
 
@@ -33,10 +34,10 @@ struct Deque
         size_t cap = 64;
         while (cap < capacity) cap <<= 1;
         auto d = cast(Deque*) allocateAligned64(Deque.sizeof);
-        if (d is null) assert(0, "forkjoin.deque: out of memory");
+        if (d is null) fatal("forkjoin.deque: out of memory");
         memset(d, 0, Deque.sizeof);
         d.slots = cast(shared(ulong)*) allocateAligned64(cap * ulong.sizeof);
-        if (d.slots is null) assert(0, "forkjoin.deque: out of memory");
+        if (d.slots is null) fatal("forkjoin.deque: out of memory");
         d.mask = cap - 1;
         d.capacity = cast(long) cap;
         return d;

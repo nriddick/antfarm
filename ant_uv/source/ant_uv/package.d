@@ -6,6 +6,10 @@
  +/
 module ant_uv;
 
+public import ant_uv.address;
+public import ant_uv.aux_pool;
+public import ant_uv.request;
+public import ant_uv.socket;
 public import ant_uv.loop;
 public import ant_uv.fibers;
 public import ant_uv.safe;

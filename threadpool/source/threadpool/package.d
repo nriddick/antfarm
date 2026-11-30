@@ -11,7 +11,8 @@ module threadpool;
 public import threadpool.topology : TopologySnapshot, LogicalProcessor, LlcDomain,
     PhysicalCore, L2Cluster, CacheInfo, discover, tableClassIndex, classE, classP,
     maxNumaLlcs, fillNumaLlcs, ProcessorId, parseCpuList, formatCpuList,
-    CpuListException, GroupingSource, noLlcIndex, OsScopeSource, scopeOsToCallingThread;
+    CpuListException, GroupingSource, noLlcIndex, noPerfRank, OsScopeSource,
+    scopeOsToCallingThread;
 public import threadpool.pool : CacheAwarePool, PoolOptions,
     Director, Selection;
 public import threadpool.resolution : PoolResolution, resolvePool, Reject,
@@ -32,5 +33,6 @@ public import threadpool.failure : WorkerFailure;
 public import threadpool.host : FarmHost, FarmHostOptions, FarmSizing, HostGroups,
     CallerPlacement, WorkerIdle, HostState, HostAttachment, autoWorkers, defaultHostPoolOptions,
     FarmHostException, FarmHostNotDrained, FarmHostResolveException, FarmHostTimeout, FarmHostFailed;
-public import threadpool.groups : GroupHost, GroupHostOptions, GroupSlot, groupFarmOf, groupToken,
-    releaseThreadTokens;
+public import threadpool.groups : GroupHost, GroupHostOptions, GroupAttachment,
+    GroupServiceResult, GroupSlot, groupFarmOf, groupToken, releaseThreadTokens,
+    stealRemoteFarm;

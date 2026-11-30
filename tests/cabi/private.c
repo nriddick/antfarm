@@ -417,9 +417,6 @@ static void root_slab_test(void) {
     }
     teardown(&f);
 }
-static void fatal_observer(const char *message, size_t bytes, void *context) {
-    (void)context; fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)bytes, message); fflush(stderr);
-}
 static const char *death_name;
 static uint32_t bad_leaf(void *u, void *s, size_t bytes, void *r, size_t rb, af_private_context *c) {
     (void)u; (void)s; (void)bytes; (void)r; (void)rb; (void)c; return AF_PRIVATE_CHILD_WAIT;
@@ -451,7 +448,7 @@ static uint32_t bad_root(void *u, void *s, size_t bytes, af_private_context *c) 
     return AF_PRIVATE_WAIT_CHILDREN;
 }
 static void death_test(const char *name) {
-    death_name = name; af_set_fatal_handler(fatal_observer, NULL);
+    death_name = name; af_set_fatal_handler(af_test_fatal_observer, NULL);
     fixture f; setup(&f); f.storage = AF_PRIVATE_COHORT_SLAB;
     af_private_roots *p = roots(&f, 8, bad_root, 0, 0); uint64_t initial = 0;
     if (!strcmp(name, "farm")) af_destroy(f.farm);

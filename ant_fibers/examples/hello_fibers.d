@@ -1,3 +1,7 @@
+/+ dub.sdl:
+    name "hello_fibers"
+    dependency "antfarm:ant_fibers" path="../.."
++/
 module hello_fibers;
 
 import antfarm;
@@ -19,8 +23,8 @@ void fiberBody()
 
 void main()
 {
-    auto farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
+    auto farm = AntFarm.create(ringMiB: 2, k: 8, expectedConsumers: 1,
+                               maxBulk: 0, maxSmall: 1, quotaSmall: 4096);
     scope (exit) farm.destroy();
 
     // A terminal task is handed to onCompletion, then recycled.

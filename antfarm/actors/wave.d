@@ -84,18 +84,21 @@ struct ActorWaveHandle
         return atomicLoad!(MemoryOrder.acq)(wave_.generation_) == generation_;
     }
 
+    private auto loadGuarded(string field)() const nothrow @nogc @system
+    {
+        alias T = typeof(atomicLoad!(MemoryOrder.acq)(__traits(getMember, wave_, field)));
+        if (wave_ is null || generation_ == 0) return T.init;
+        if (atomicLoad!(MemoryOrder.acq)(wave_.generation_) != generation_) return T.init;
+        immutable result = atomicLoad!(MemoryOrder.acq)(__traits(getMember, wave_, field));
+        return atomicLoad!(MemoryOrder.acq)(wave_.generation_) == generation_ ? result : T.init;
+    }
+
     /// True when the observed generation has finished. An acquire load that
     /// observes finished also observes every actor operation in the wave;
     /// completion-hook tails may still be running.
     @property bool finished() const nothrow @nogc @system
     {
-        if (wave_ is null || generation_ == 0) return false;
-        immutable before = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        if (before != generation_) return false;
-        immutable status = atomicLoad!(MemoryOrder.acq)(wave_.status_);
-        immutable after = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        return after == generation_
-            && (status & waveFinishedBit) != 0;
+        return (loadGuarded!"status_"() & waveFinishedBit) != 0;
     }
 
     /// True when admission rejected a stale, non-idle, duplicate or foreign
@@ -103,12 +106,7 @@ struct ActorWaveHandle
     /// interference sets interrupted instead, and does not fail an operation.
     @property bool failed() const nothrow @nogc @system
     {
-        if (wave_ is null || generation_ == 0) return false;
-        immutable before = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        if (before != generation_) return false;
-        immutable status = atomicLoad!(MemoryOrder.acq)(wave_.status_);
-        immutable after = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        return after == generation_ && (status & waveFailedBit) != 0;
+        return (loadGuarded!"status_"() & waveFailedBit) != 0;
     }
 
     /// True when an executed operation observed a concurrent wake, send or
@@ -118,38 +116,19 @@ struct ActorWaveHandle
     /// the operation's exit transition need not set this diagnostic bit.
     @property bool interrupted() const nothrow @nogc @system
     {
-        if (wave_ is null || generation_ == 0) return false;
-        // Match failed's acquire generation sandwich: reject a reused handle
-        // and acquire the status publication for this observed generation.
-        immutable before = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        if (before != generation_) return false;
-        immutable status = atomicLoad!(MemoryOrder.acq)(wave_.status_);
-        immutable after = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        return after == generation_ && (status & waveInterruptedBit) != 0;
+        return (loadGuarded!"status_"() & waveInterruptedBit) != 0;
     }
 
     /// Tables completed by the observed generation so far.
     @property ulong progress() const nothrow @nogc @system
     {
-        if (wave_ is null || generation_ == 0) return 0;
-        immutable before = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        if (before != generation_) return 0;
-        immutable result = atomicLoad!(MemoryOrder.acq)(
-            wave_.tablesCompleted_);
-        immutable after = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        return after == generation_ ? result : 0;
+        return loadGuarded!"tablesCompleted_"();
     }
 
     /// Tables published by the observed generation so far.
     @property ulong length() const nothrow @nogc @system
     {
-        if (wave_ is null || generation_ == 0) return 0;
-        immutable before = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        if (before != generation_) return 0;
-        immutable result = atomicLoad!(MemoryOrder.acq)(
-            wave_.tablesPublished_);
-        immutable after = atomicLoad!(MemoryOrder.acq)(wave_.generation_);
-        return after == generation_ ? result : 0;
+        return loadGuarded!"tablesPublished_"();
     }
 }
 
@@ -250,29 +229,9 @@ public:
                 scope ref ActorBorrow!T) nothrow @nogc @system),
             "wave operation must accept scope ref ActorBorrow!T and be nothrow @nogc @system");
         if (actors.length == 0) return 0;
-        if (atomicLoad!(MemoryOrder.acq)(generation_) == 0)
-            fatal("publish uninitialized actor wave");
-        if ((atomicLoad!(MemoryOrder.acq)(status_) & waveSealedBit) != 0)
-            fatal("publish sealed actor wave");
-
-        immutable oldLength = atomicFetchAdd!(MemoryOrder.acq_rel)(
-            tablesPublished_, 1UL);
-        if (oldLength == ulong.max) fatal("actor wave table count wrap");
-        atomicFetchAdd!(MemoryOrder.acq_rel)(pendingCredits_, 1UL);
-
-        Callback header;
-
-        header = &actorWavePayloadCallback!(T, operation);
-        auto bodies = ActorWaveBodyRange!T(actors, &this);
-        immutable written = cast(size_t) farm_.write(header, bodies, 3, token, avgCost, &tableCompletion_);
-        if (written == 0)
-        {
-            immutable before = atomicFetchSub!(MemoryOrder.acq_rel)(
-                tablesPublished_, 1UL);
-            if (before == 0) fatal("actor wave table count underflow");
-            releaseCredit(); // producer hold prevents completion here
-        }
-        return written;
+        checkPublishable();
+        return publishImpl(&actorWavePayloadCallback!(T, operation),
+            ActorWaveBodyRange!T(actors, &this), 3, token, avgCost);
     }
 
     // Erased handles may have different state layouts. Keep the same reservation,
@@ -283,26 +242,36 @@ public:
             uint avgCost = publishAvgCost) nothrow @nogc @system
     {
         if (actors.length == 0) return 0;
-        if (atomicLoad!(MemoryOrder.acq)(generation_) == 0)
-            fatal("publish uninitialized actor wave");
-        if ((atomicLoad!(MemoryOrder.acq)(status_) & waveSealedBit) != 0)
-            fatal("publish sealed actor wave");
+        checkPublishable();
         if (operation is null) fatal("null erased actor wave operation");
-        immutable oldLength = atomicFetchAdd!(MemoryOrder.acq_rel)(tablesPublished_, 1UL);
-        if (oldLength == ulong.max) fatal("actor wave table count wrap");
-        atomicFetchAdd!(MemoryOrder.acq_rel)(pendingCredits_, 1UL);
         ActorWaveBodyRange!(void, R, true) bodies;
         bodies.actors_ = actors;
         bodies.wave_ = &this;
         bodies.operation_ = operation;
         bodies.context_ = context;
-        immutable written = cast(size_t) farm_.write(&erasedActorWavePayloadCallback,
-            bodies, 5, token, avgCost, &tableCompletion_);
+        return publishImpl(&erasedActorWavePayloadCallback, bodies, 5, token, avgCost);
+    }
+
+    private void checkPublishable() nothrow @nogc @system
+    {
+        if (atomicLoad!(MemoryOrder.acq)(generation_) == 0)
+            fatal("publish uninitialized actor wave");
+        if ((atomicLoad!(MemoryOrder.acq)(status_) & waveSealedBit) != 0)
+            fatal("publish sealed actor wave");
+    }
+
+    private size_t publishImpl(R)(Callback header, R bodies, ulong bodyWords,
+            ref Token token, uint avgCost) nothrow @nogc @system
+    {
+        immutable oldLength = atomicFetchAdd!(MemoryOrder.acq_rel)(tablesPublished_, 1UL);
+        if (oldLength == ulong.max) fatal("actor wave table count wrap");
+        atomicFetchAdd!(MemoryOrder.acq_rel)(pendingCredits_, 1UL);
+        immutable written = cast(size_t) farm_.write(header, bodies, bodyWords, token, avgCost, &tableCompletion_);
         if (written == 0)
         {
             immutable before = atomicFetchSub!(MemoryOrder.acq_rel)(tablesPublished_, 1UL);
             if (before == 0) fatal("actor wave table count underflow");
-            releaseCredit();
+            releaseCredit(); // producer hold prevents completion here
         }
         return written;
     }
@@ -477,23 +446,6 @@ private void invokeErasedWave(scope ref ActorErasedBorrow borrow,
     operation(borrow, context);
 }
 
-private extern(C) void erasedActorWavePayloadCallback(const(ulong)* ptr, size_t words)
-    nothrow @nogc @system
-{
-    if (words != 5) fatal("erased actor wave payload length corrupt");
-    auto body = ptr[0 .. words];
-    auto slot = cast(ActorSlot*) cast(void*) actorWaveBodyWord(body, 0);
-    immutable generation = actorWaveBodyWord(body, 1);
-    auto wave = cast(ActorWave*) cast(void*) actorWaveBodyWord(body, 2);
-    auto operation = cast(ActorErasedWaveOperation) actorWaveBodyWord(body, 3);
-    auto context = cast(void*) actorWaveBodyWord(body, 4);
-    if (slot is null || wave is null || operation is null)
-        fatal("erased actor wave payload identity corrupt");
-    if (!dispatchActorWavePayload!(ActorErasedBorrow, invokeErasedWave)(
-            slot, generation, operation, context))
-        wave.setStatusBits(waveInterruptedBit);
-}
-
 private ulong actorWaveBodyWord(PayloadBody body, size_t index)
     nothrow @nogc @system
 {
@@ -501,19 +453,44 @@ private ulong actorWaveBodyWord(PayloadBody body, size_t index)
         *cast(shared ulong*) (body.ptr + index));
 }
 
+private void loadWaveHeader(const(ulong)* ptr, size_t words, size_t expected,
+        string lenMsg, string idMsg, out ActorSlot* slot, out ulong generation,
+        out ActorWave* wave) nothrow @nogc @system
+{
+    if (words != expected) fatal(lenMsg);
+    auto body = ptr[0 .. words];
+    slot = cast(ActorSlot*) cast(void*) actorWaveBodyWord(body, 0);
+    generation = actorWaveBodyWord(body, 1);
+    wave = cast(ActorWave*) cast(void*) actorWaveBodyWord(body, 2);
+    if (slot is null || wave is null) fatal(idMsg);
+}
+
+private extern(C) void erasedActorWavePayloadCallback(const(ulong)* ptr, size_t words)
+    nothrow @nogc @system
+{
+    ActorSlot* slot;
+    ulong generation;
+    ActorWave* wave;
+    loadWaveHeader(ptr, words, 5, "erased actor wave payload length corrupt",
+        "erased actor wave payload identity corrupt", slot, generation, wave);
+    auto body = ptr[0 .. words];
+    auto operation = cast(ActorErasedWaveOperation) actorWaveBodyWord(body, 3);
+    auto context = cast(void*) actorWaveBodyWord(body, 4);
+    if (operation is null) fatal("erased actor wave payload identity corrupt");
+    if (!dispatchActorWavePayload!(ActorErasedBorrow, invokeErasedWave)(
+            slot, generation, operation, context))
+        wave.setStatusBits(waveInterruptedBit);
+}
+
 private extern(C) void actorWavePayloadCallback(T, alias operation)(const(ulong)* bodyPtr, size_t bodyWords) nothrow @nogc @system
 {
-    auto body = bodyPtr[0 .. bodyWords];
-    if (body.length != 3)
-        fatal("actor wave payload length corrupt");
-    auto slot = cast(ActorSlot*) cast(void*) actorWaveBodyWord(body, 0);
-    immutable generation = actorWaveBodyWord(body, 1);
-    auto wave = cast(ActorWave*) cast(void*) actorWaveBodyWord(body, 2);
-    if (slot is null || wave is null)
-        fatal("actor wave payload identity corrupt");
+    ActorSlot* slot;
+    ulong generation;
+    ActorWave* wave;
+    loadWaveHeader(bodyPtr, bodyWords, 3, "actor wave payload length corrupt",
+        "actor wave payload identity corrupt", slot, generation, wave);
     if (!dispatchActorWavePayload!(T, operation)(slot, generation))
         wave.setStatusBits(waveInterruptedBit);
-    return;
 }
 
 private extern(C) void actorWaveTableCompleted(void* context) nothrow @nogc @system

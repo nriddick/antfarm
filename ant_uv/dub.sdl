@@ -16,6 +16,8 @@ dependency "ant_fibers" path="../ant_fibers"
 preGenerateCommands "python3 \"$PACKAGE_DIR/../scripts/build-libuv.py\"" platform="linux"
 extraDependencyFiles "../.build/libuv/pinned/lib/libuv.a" platform="linux"
 lflags "$PACKAGE_DIR/../.build/libuv/pinned/lib/libuv.a" "-ldl" platform="linux"
+preGenerateCommands "python \"$PACKAGE_DIR/../scripts/build-libuv.py\"" platform="windows"
+extraDependencyFiles "../.build/libuv/pinned/lib/uv.lib" platform="windows"
 lflags "/LIBPATH:$PACKAGE_DIR/../.build/libuv/pinned/lib" platform="windows"
 libs "uv" platform="windows"
 

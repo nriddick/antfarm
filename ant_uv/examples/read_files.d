@@ -4,7 +4,7 @@
 +/
 /// Worker Fibers on a GroupHost read files through one libuv loop thread.
 ///
-///     dub run --single ant_uv/examples/read_files.d -- /etc/hostname /etc/os-release
+///     dub run --single ant_uv/examples/read_files.d -- README.md LICENSE
 module read_files;
 
 import ant_fibers;
@@ -40,7 +40,7 @@ void delegate() reader(UvLoop loop, FiberDomain domain, string path, shared(long
 
 void main(string[] args)
 {
-    auto paths = args.length > 1 ? args[1 .. $] : ["/etc/hostname", "/etc/os-release"];
+    auto paths = args.length > 1 ? args[1 .. $] : ["README.md", "LICENSE"];
 
     // The application's one loop thread. UvLoopOptions.cpu pins it to a
     // CPU kept out of the worker set; auxCpus places libuv's own threads.

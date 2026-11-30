@@ -125,9 +125,12 @@ The defaults are:
 Everything about a second LLC group, the cost of crossing one, the host
 loop against a hand-written consumer loop and the child-batch tuning is on
 its own page: [scaling across groups](scaling-groups.md). In short: with
-`FarmHostOptions.groups = HostGroups.all()` every group supplies workers,
-and `farmPerGroup` gives each group its own Farm, with `createRuntime` and
-`createPark` taking the group a runtime or park runs on.
+`FarmHostOptions.groups = HostGroups.all()` (or `HostGroups.all(home)` to keep
+the caller in a chosen group) every group supplies workers, and `farmPerGroup`
+gives each group its own Farm, with `createRuntime` and `createPark` taking the
+group a runtime or park runs on. Opt into `allowCrossGroupSteal` (with
+`farmPerGroup`) when an idle group's workers should temporarily subscribe to
+and drain a busy remote group's Farm, unsubscribing immediately on leave.
 
 ## Progress and waking
 
@@ -229,22 +232,59 @@ Join every thread that may call `requestCancel` on a host park before
 `close()`. The host cannot see those threads. Views subscribed outside the
 host (`FarmSizing.extraConsumers`) must unsubscribe first as well.
 
-While it has workers, a host runs on a `GroupHost` (`host.groupHost`) and so
-owns the process's single `CacheAwarePool`. A second host with workers, a
-`GroupHost` (the fork-join dispatcher's, say), or a host started beside an
-application-started pool, is rejected with a `FarmHostException`, and the
-running one is left alone. Hosts with `workers == 0` start no pool and can
-coexist with any of them.
+## Composing layers on one pool
 
-Fibers join a host two ways. `ant_fibers.host.attachFiberDomain(host,
-new FiberDomain(host.farm))` serves a one-lane domain from the control
-thread's `step()` and runs its Fibers on the host's consumers; use it when
-the control thread already drives the host
-([examples/fiber_cancel_at.d](../../examples/fiber_cancel_at.d)). To have the
-pool workers serve the domain (timers, retirement under `serviceThreads`,
-one lane per group with `farmPerGroup`), put `FiberGroups.attachment` in
-`FarmHostOptions.attachments` instead
-([ant_fibers/README.md](../../ant_fibers/README.md#run-on-a-grouphost)).
+The process owns one `CacheAwarePool`, wrapped by a `GroupHost`. A `FarmHost`
+with workers runs on a `GroupHost` (`host.groupHost`), and a standalone
+`Dispatcher.start()` starts its own `GroupHost`. Starting a second host with
+workers—or calling `Dispatcher.start()` beside a live `FarmHost` or
+`GroupHost`—is rejected with an exception, leaving the running one alone.
+(`FarmHost` with `workers == 0` starts no pool and can coexist with any of
+them.)
+
+To share that single worker pool across the fork-join dispatcher, Fibers, and
+bare payloads or actors, attach the layers to one `GroupHost` (or `FarmHost`)
+via `GroupHostOptions.attachments` / `FarmHostOptions.attachments` before
+starting it:
+
+```d
+import threadpool;
+import forkjoin;
+import ant_fibers;
+
+Dispatcher d;
+auto domain = new FiberDomain(FiberDomainOptions.init); // caller is Director
+auto fibers = new FiberGroups(domain);
+
+GroupHostOptions o;
+o.groups = HostGroups.all();
+o.farmPerGroup = true;
+o.farm.extraSmallProducers = 1;            // dispatcher's shared submit token
+o.attachments = [d.attachment(DispatcherOptions.perGroup()), fibers.attachment];
+
+auto host = new GroupHost(o);
+scope (exit) host.close();
+d.start(host);                             // caller enters as participant 0
+scope (exit) d.stop();                     // drains fork-join roots before host.close()
+
+// Use forkJoinFor/forkJoinReduce/runRoot and fibers.spawn(...) on the same pool.
+// Drain and retire `domain` (beginShutdown, wait for drained, retire) before host.close().
+```
+
+- **With a `FarmHost`:** put the same `GroupAttachment`s in
+  `FarmHostOptions.attachments` (setting `farm.extraSmallProducers >= 1` when
+  attaching `Dispatcher`), construct the `FarmHost`, and call
+  `d.start(host.groupHost)` on the control thread. Stop the dispatcher and
+  drain/retire the Fiber domain before `host.close()` or `host.closeOrAbandon()`.
+- **Control-thread-driven Fibers on a `FarmHost`:** if the control thread
+  already drives `host.step()` and you only need one lane without worker-side
+  timers or `serviceThreads` retirement, use
+  `ant_fibers.host.attachFiberDomain(host, new FiberDomain(host.farm))` instead
+  ([examples/fiber_cancel_at.d](../../examples/fiber_cancel_at.d)). Put
+  `FiberGroups.attachment` in `FarmHostOptions.attachments` whenever you want
+  pool workers to serve timers, `serviceThreads` retirement, or one lane per
+  group with `farmPerGroup`
+  ([ant_fibers/README.md](../../ant_fibers/README.md#run-on-a-grouphost)).
 
 ## Parallel regions
 

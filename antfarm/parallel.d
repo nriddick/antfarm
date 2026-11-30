@@ -14,12 +14,11 @@
 module antfarm.parallel;
 
 public import antfarm;
-import antfarm.templates : callbackFor, argsConvert, payloadRange, PayloadGrainRange;
+import antfarm.templates : argsConvert, callbackFor, ceilDiv, loadBody,
+    PayloadGrainRange, payloadRange, suitableRange;
 import core.atomic;
 import core.stdc.stdlib : malloc, free;
-import core.stdc.string : memcpy;
-import std.range.primitives : ElementType, hasLength, hasSlicing,
-    isRandomAccessRange;
+import std.range.primitives : ElementType;
 import std.traits : hasUnsharedAliasing, Parameters;
 
 /// Scheduling hints for a parallel region.
@@ -30,8 +29,6 @@ struct Options
     void function(void*) nothrow @nogc @system wake; /// Wake peers after publication and idle polls.
     void* wakeContext;                   /// Borrowed until region completion; passed to wake.
 }
-
-private enum suitableRange(R) = isRandomAccessRange!R && hasLength!R && hasSlicing!R;
 
 private void validateRange(R)() nothrow @nogc @system
 {
@@ -48,23 +45,6 @@ private void validateFunction(alias fn, R)() nothrow @nogc @system
         "parallel callback must accept one range element without narrowing");
     // Reuse the packing API's complete signature/aliasing checks.
     auto checked = callbackFor!fn();
-}
-
-private size_t ceilDiv(size_t n, size_t d) pure nothrow @nogc @safe
-{
-    return n / d + (n % d != 0);
-}
-
-private T loadBody(T)(PayloadBody body) nothrow @nogc @system
-{
-    enum words = (T.sizeof + 7) / 8;
-    if (body.length != words) fatal("parallel payload body length mismatch");
-    ulong[words] copy;
-    foreach (i; 0 .. words)
-        copy[i] = atomicLoad!(MemoryOrder.raw)(*cast(shared ulong*) (body.ptr + i));
-    T value = void;
-    memcpy(&value, copy.ptr, T.sizeof);
-    return value;
 }
 
 /// The grained adapter type shared with the packed-argument helpers.
@@ -170,8 +150,8 @@ private struct Submission(R)
 
     static extern(C) void invoke(const(ulong)* bodyPtr, size_t bodyWords) nothrow @nogc @system
     {
-        auto body = bodyPtr[0 .. bodyWords];
-        auto values = loadBody!(typeof(words))(body);
+        auto values = loadBody!(typeof(words))(bodyPtr[0 .. bodyWords],
+            "parallel payload body length mismatch");
         auto state = cast(Region!R*) values[0];
         immutable first = cast(size_t) values[1];
         immutable remaining = cast(size_t) state.source.length - first;

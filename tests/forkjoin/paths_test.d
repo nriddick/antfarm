@@ -227,7 +227,7 @@ bool runPathsTest()
         if (cpus.length >= 2)
         {
             DispatcherOptions o;
-            o.crossDiv = 0;
+            o.crossAfter = 0;
             o.farmPerGroup = true;
             Dispatcher d;
             d.start(cpus, o);
@@ -240,13 +240,13 @@ bool runPathsTest()
         if (cpus.length >= 2)
         {
             DispatcherOptions o;
-            o.crossDiv = 2;
+            o.crossAfter = 2;
             Dispatcher d;
             d.start(cpus, o);
             discardCounters();
             ok &= runTwo(10, "biased");
             d.stop();
-            report("two groups, biased victims");
+            report("two groups, local-first victims");
         }
     }
     return ok;

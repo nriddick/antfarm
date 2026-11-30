@@ -89,7 +89,7 @@ uint setError(uint status, const(char)[] message = null, int osError = 0) nothro
     return status;
 }
 
-private T* allocate(T)() nothrow @nogc @system
+package(antfarm) T* allocate(T)() nothrow @nogc @system
 {
     auto p = cast(T*) malloc(T.sizeof);
     if (p !is null)

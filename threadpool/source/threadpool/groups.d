@@ -32,16 +32,18 @@ import core.time : Duration, msecs;
 import std.exception : enforce;
 import std.typecons : Rebindable;
 import threadpool.bins : at, home, install, uninstall, makeBins;
-import threadpool.host : autoWorkers, CallerPlacement, FarmHostOptions, FarmHostException,
-    FarmHostResolveException, FarmSizing, gHostClaimed, HostGroups, HostPlan, planHost,
-    WorkerIdle, defaultHostPoolOptions;
+public import threadpool.plan : autoWorkers, CallerPlacement, defaultHostPoolOptions,
+    FarmHostException, FarmHostFailed, FarmHostNotDrained, FarmHostResolveException,
+    FarmHostTimeout, FarmSizing, HostGroups, WorkerIdle;
+import threadpool.plan : gHostClaimed, HostCoreOptions, HostPlan, planHost;
 import threadpool.hybrid : anyArmed, ManagedPumpResult, ManagedWorkerHooks, wakeOneArmed,
     wakeOneArmedIn, WorkerBody, WorkerSelf, WorkerStop;
-import threadpool.pin : PinOutcome, pinProcessor, ThreadAffinity, WorkerPlacement, confineCallingThread,
+import threadpool.pin : PinOutcome, ThreadAffinity, WorkerPlacement, confineCallingThread,
     restoreCallingThread;
 import threadpool.pool : CacheAwarePool, Director, PoolOptions;
 import threadpool.resolution : GroupDisposition, PoolResolution;
-import threadpool.topology : liveTopology, noLlcIndex, ProcessorId, TopologySnapshot;
+import threadpool.topology : liveTopology, ProcessorId, TopologySnapshot;
+import threadpool.worker : gRunFlag;
 
 /// One LLC group's Farm, installed on the threadpool registry.
 struct GroupSlot
@@ -134,12 +136,46 @@ struct GroupHostOptions
     /// One Farm per selected group, consumed only by that group's workers;
     /// false shares one Farm among every selected group.
     bool farmPerGroup = false;
+    /// Opt-in cross-group Farm stealing (requires `farmPerGroup`): when a
+    /// worker's home Farm is empty, it may temporarily subscribe to a remote
+    /// group's Farm whose write tail moved, drain while home stays quiet, and
+    /// unsubscribe immediately on leave. Every Farm is sized for worst-case
+    /// concurrent consumers (`totalWorkers + external`).
+    bool allowCrossGroupSteal = false;
 }
 
 private __gshared GroupAttachment[] gAttachments;
 private __gshared bool gHostConsumes; // no attachment consumes: the host's view does
-private ConsumerView tHostView;
-private bool tHostSubscribed;
+package(threadpool) __gshared bool gAllowCrossGroupSteal;
+package(threadpool) shared ulong gStealEpoch;
+private ulong[32] tStealSeenWt;
+private ulong tStealEpoch;
+private uint tStealNext;
+package(threadpool) ConsumerView tHostView;
+package(threadpool) bool tHostSubscribed;
+
+/// Ensure the calling worker holds a subscribed view of its home Farm.
+/// Returns 0 if already subscribed, 1 if freshly subscribed, `long.min` if
+/// no slot/Farm is installed, or the negative `ConsumerView.subscribe` error.
+pragma(inline, true)
+package(threadpool) long ensureHostView() @nogc nothrow
+{
+    if (tHostSubscribed) return 0;
+    auto slot = home!GroupSlot();
+    if (slot is null || slot.farm is null) return long.min;
+    immutable result = tHostView.subscribe(slot.farm);
+    if (result < 0) return result;
+    tHostSubscribed = true;
+    return 1;
+}
+
+/// Unsubscribe the calling worker's host-owned Farm view, if subscribed.
+package(threadpool) void releaseHostView(WorkerSelf* = null) @nogc nothrow
+{
+    if (!tHostSubscribed) return;
+    tHostView.unsubscribe();
+    tHostSubscribed = false;
+}
 
 // Raw lane, one attachment: its body is installed directly, so the fork-join
 // dispatcher's loop is byte-identical to a pool it ran alone on.
@@ -159,16 +195,82 @@ private bool groupRawBody(WorkerSelf* self) @nogc nothrow
     return progress;
 }
 
-private bool hostConsume() @nogc nothrow
+/// Try to steal work from a remote group's Farm when `allowCrossGroupSteal` is
+/// enabled and the calling worker's home Farm is empty. Uses a pinless write-tail
+/// hint before temporarily subscribing with `subscribeOnce`, drains while the
+/// home Farm stays quiet, and unsubscribes unconditionally before returning so
+/// no remote Farm is ever pinned during home work or parking.
+///
+/// Called automatically by `FarmHost` and managed host-consumed `GroupHost`
+/// loops; custom consuming `WorkerBody` attachments may call it after their
+/// local `consumeNext()` returns `false`.
+bool stealRemoteFarm(WorkerSelf* self = null) @nogc nothrow
 {
-    if (!tHostSubscribed)
+    if (!gAllowCrossGroupSteal || inFarmCallback()) return false;
+    auto slot = home!GroupSlot();
+    if (slot is null) return false;
+    auto farms = gFarms;
+    immutable n = farms.length;
+    if (n < 2) return false;
+
+    immutable epoch = atomicLoad!(MemoryOrder.acq)(gStealEpoch);
+    if (tStealEpoch != epoch)
     {
-        auto slot = home!GroupSlot();
-        if (slot is null || slot.farm is null) return false;
-        if (tHostView.subscribe(slot.farm) < 0) fatal("GroupHost: worker view subscription failed");
-        tHostSubscribed = true;
+        tStealSeenWt[] = 0;
+        tStealEpoch = epoch;
+        tStealNext = self !is null ? self.workerIndex : 0;
     }
-    return tHostView.consumeNext();
+
+    immutable homeIdx = slot.farmIndex;
+    auto homeFarm = slot.farm;
+    immutable homeWt = homeFarm !is null ? atomicLoad!(MemoryOrder.raw)(homeFarm.Wt) : 0;
+
+    foreach (step; 0 .. n)
+    {
+        immutable idx = (tStealNext + step) % n;
+        if (idx == homeIdx) continue;
+        auto rf = farms[idx];
+        if (rf is null) continue;
+        immutable wt = atomicLoad!(MemoryOrder.raw)(rf.Wt);
+        if (idx < tStealSeenWt.length && wt == tStealSeenWt[idx])
+            continue;
+
+        ConsumerView view;
+        if (view.subscribeOnce(rf) < 0)
+            continue;
+        scope (exit) view.unsubscribe();
+
+        bool stole;
+        for (;;)
+        {
+            if (view.consumeNext())
+            {
+                stole = true;
+                if (homeFarm !is null && atomicLoad!(MemoryOrder.raw)(homeFarm.Wt) != homeWt)
+                    break;
+                if (atomicLoad!(MemoryOrder.acq)(gRunFlag) == 0)
+                    break;
+                continue;
+            }
+            // Remote drained and swept; record reached frontier.
+            if (idx < tStealSeenWt.length)
+                tStealSeenWt[idx] = view.nextSeq;
+            break;
+        }
+        tStealNext = cast(uint)((idx + 1) % n);
+        if (stole) return true;
+        if (homeFarm !is null && atomicLoad!(MemoryOrder.raw)(homeFarm.Wt) != homeWt)
+            return false;
+    }
+    return false;
+}
+
+private bool hostConsume(WorkerSelf* self = null) @nogc nothrow
+{
+    immutable r = ensureHostView();
+    if (r == long.min) return false;
+    if (r < 0) fatal("GroupHost: worker view subscription failed");
+    return tHostView.consumeNext() || stealRemoteFarm(self);
 }
 
 // Managed lane: every attachment per step; park until the earliest deadline.
@@ -182,7 +284,7 @@ private ManagedPumpResult groupManagedPump(WorkerSelf* self)
 {
     bool progress;
     long deadline = long.max;
-    if (gHostConsumes && hostConsume()) progress = true;
+    if (gHostConsumes && hostConsume(self)) progress = true;
     foreach (ref a; gAttachments)
         if (a.body !is null && a.body(self)) progress = true;
     foreach (ref a; gAttachments)
@@ -202,14 +304,14 @@ private void groupManagedStop(WorkerSelf* self)
         if (a.finish !is null) a.finish(self);
     foreach (ref a; gAttachments)
         if (a.stop !is null) a.stop(self);
-    if (tHostSubscribed) { tHostView.unsubscribe(); tHostSubscribed = false; }
+    releaseHostView();
     releaseThreadTokens();
 }
 
 // Per thread: one lazily registered token per Farm.
 private Token* tTokens;
 private size_t tTokenCount;
-private __gshared AntFarm*[] gFarms;
+package(threadpool) __gshared AntFarm*[] gFarms;
 
 /// Releases the calling thread's tokens on every Farm. Called for workers
 /// after their stop hook and for the caller in `close`; call it yourself
@@ -265,7 +367,7 @@ final class GroupHost
     /// `FarmHost.resolve` with the mapped options).
     static PoolResolution resolve(const GroupHostOptions options)
     {
-        return planHost(liveTopology(), mapOptions(options)).resolution;
+        return planHost(liveTopology(), coreOptions(options)).resolution;
     }
 
     /// As `this(options)` with one consuming `@nogc` attachment, `body`/`stop`,
@@ -281,6 +383,13 @@ final class GroupHost
     /// the attachments' `install` hooks and start the pool. All or nothing.
     this(GroupHostOptions options)
     {
+        this(cast(HostPlan) null, options);
+    }
+
+    /// Construct using an already-computed `HostPlan` (used by `FarmHost` to
+    /// avoid planning twice).
+    package(threadpool) this(HostPlan precomputedPlan, GroupHostOptions options)
+    {
         import std.format : format;
 
         director_ = Director.init;
@@ -289,9 +398,8 @@ final class GroupHost
             enforce(a.body !is null || a.managed, "GroupHost: an attachment needs a body or a managed hook");
         if (options.workers != 0 && options.attachments.length == 0)
             throw new FarmHostException("GroupHost: workers need at least one attachment");
-        auto mapped = mapOptions(options);
         ref const(TopologySnapshot) snap = liveTopology();
-        plan_ = planHost(snap, mapped);
+        plan_ = precomputedPlan !is null ? precomputedPlan : planHost(snap, coreOptions(options));
         resolution_ = plan_.resolution;
         control_ = Thread.getThis();
         groups_ = plan_.groups.dup;
@@ -416,13 +524,25 @@ final class GroupHost
         return groupToken(llc);
     }
 
+    /// True when cross-group Farm stealing is enabled (`farmPerGroup` +
+    /// `allowCrossGroupSteal`).
+    @property bool allowCrossGroupSteal() const @nogc nothrow { return options_.allowCrossGroupSteal; }
+
     // ---- waking -------------------------------------------------------------
 
     /// Wakes one armed or parked worker; false when none is armed.
     bool wakeOne() @nogc nothrow { return wakeOneArmed(); }
-    /// Wakes one armed or parked worker of group `llc`, which is the only
-    /// kind that will poll that group's Farm; false when none is armed.
+    /// Wakes one armed or parked worker of group `llc`; false when none in
+    /// group `llc` is armed. Strict to group `llc`.
     bool wakeOneIn(ushort llc) @nogc nothrow { return wakeOneArmedIn(llc); }
+    /// Wakes one armed or parked worker of group `llc` if any; otherwise,
+    /// when `allowCrossGroupSteal` is enabled, falls back to waking any armed
+    /// worker across groups. False when none is armed.
+    bool wakeOnePrefer(ushort llc) @nogc nothrow
+    {
+        if (wakeOneArmedIn(llc)) return true;
+        return options_.allowCrossGroupSteal && wakeOneArmed();
+    }
     /// The hot-path test before `wakeOne`.
     bool anyWorkerArmed() @nogc nothrow { return anyArmed(); }
     /// Wakes every worker.
@@ -487,11 +607,13 @@ private:
     ThreadAffinity previousAffinity_;
     Thread control_;
 
-    static FarmHostOptions mapOptions(const GroupHostOptions o)
+    static HostCoreOptions coreOptions(const GroupHostOptions o)
     {
-        FarmHostOptions m;
+        HostCoreOptions m;
         m.workers = o.workers;
         m.groups = cast(HostGroups) o.groups;
+        m.farmPerGroup = o.farmPerGroup;
+        m.allowCrossGroupSteal = o.allowCrossGroupSteal;
         immutable explicitCaller = o.callerProcessor.lp != ushort.max;
         m.caller = explicitCaller ? CallerPlacement.unchanged : o.caller;
         m.callerConsumes = o.callerConsumes;
@@ -526,7 +648,10 @@ private:
         {
             foreach (g; groups_)
             {
-                uint consumers = resolution_.workerCountIn(g) * viewsPerWorker
+                immutable localWorkers = resolution_.workerCountIn(g);
+                immutable remoteStealers = options_.allowCrossGroupSteal
+                    ? cast(uint)(resolution_.workers.length - localWorkers) : 0;
+                uint consumers = localWorkers * viewsPerWorker + remoteStealers
                     + (callerConsumes && g == callerGroup_ ? 1 : 0) + f.extraConsumers;
                 farms_ ~= createOne(consumers == 0 ? 1 : consumers, smallProducers, g);
             }
@@ -580,6 +705,8 @@ private:
         gAttachments = options_.attachments;
         gHostConsumes = true;
         foreach (ref a; gAttachments) if (a.consumes) gHostConsumes = false;
+        gAllowCrossGroupSteal = options_.allowCrossGroupSteal && farms_.length > 1;
+        atomicOp!"+="(gStealEpoch, 1u);
         poolOptions.workerBody = null;
         poolOptions.workerStop = null;
         poolOptions.managedWorker = ManagedWorkerHooks.init;
@@ -619,6 +746,7 @@ private:
             if (options_.attachments[i].uninstall !is null) options_.attachments[i].uninstall(this);
         installedThrough_ = 0;
         gAttachments = null;
+        gAllowCrossGroupSteal = false;
         releaseThreadTokens(); // the caller's
         if (installed_)
         {

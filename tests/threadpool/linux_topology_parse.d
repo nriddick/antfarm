@@ -51,6 +51,8 @@ private struct TestCpu
     bool online = true;
     bool omitOnlineFile = false;
     ushort numa;
+    string prefcoreRank;
+    string highestPerf;
     TestCache[] caches;
 }
 
@@ -89,6 +91,10 @@ private string writeTree(TestCpu[] cpus, string present, string online,
         writeFile(buildPath(dir, "topology", "core_id"), toString(c.core));
         writeFile(buildPath(dir, "topology", "physical_package_id"), toString(c.pkg));
         writeFile(buildPath(dir, "topology", "thread_siblings_list"), c.siblings);
+        if (c.prefcoreRank.length)
+            writeFile(buildPath(dir, "cpufreq", "amd_pstate_prefcore_ranking"), c.prefcoreRank);
+        if (c.highestPerf.length)
+            writeFile(buildPath(dir, "acpi_cppc", "highest_perf"), c.highestPerf);
         foreach (i, cache; c.caches)
         {
             auto idx = buildPath(dir, "cache", "index" ~ toString(cast(uint) i));
@@ -763,4 +769,32 @@ unittest
     try parseSysfsTopology(buildPath(root, "missing"));
     catch (Exception) missingCpus = true;
     assert(missingCpus);
+}
+
+unittest
+{
+    // Linux perfRank: prefer cpufreq/amd_pstate_prefcore_ranking, fall back to
+    // acpi_cppc/highest_perf, absent -> noPerfRank, aggregated per LlcDomain.
+    TestCpu[] cpus;
+    foreach (ushort i; 0 .. 4)
+    {
+        TestCpu c;
+        c.cpu = i;
+        c.core = i;
+        c.siblings = format("%s", i);
+        c.caches = [TestCache(3, "Unified", "32M", 64, 16, i < 2 ? "0-1" : "2-3", i < 2 ? 0 : 1)];
+        if (i == 0) { c.prefcoreRank = "206"; c.highestPerf = "166"; }
+        else if (i == 1) { c.highestPerf = "180"; }
+        // cpus 2 and 3 omit both files -> noPerfRank
+        cpus ~= c;
+    }
+    auto root = writeTree(cpus, "0-3", "0-3", [ushort(0): "0-3"]);
+    scope (exit) rmdirRecurse(root);
+    auto snap = parseSysfsTopology(buildPath(root, "cpu"), buildPath(root, "node"));
+    assert(snap.processors[0].perfRank == 206, "amd_pstate_prefcore_ranking takes precedence");
+    assert(snap.processors[1].perfRank == 180, "falls back to acpi_cppc/highest_perf");
+    assert(snap.processors[2].perfRank == noPerfRank);
+    assert(snap.processors[3].perfRank == noPerfRank);
+    assert(snap.llcDomains[0].minPerfRank == 180 && snap.llcDomains[0].maxPerfRank == 206);
+    assert(snap.llcDomains[1].minPerfRank == noPerfRank && snap.llcDomains[1].maxPerfRank == noPerfRank);
 }

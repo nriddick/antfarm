@@ -164,7 +164,7 @@ bool runFeaturesTest()
     }
 
     // 5. Presets and the counters printer. Both overloads keep the preset's
-    //    shape; start() alone is perGroup.
+    //    shape; start() alone matches DispatcherOptions.oneFarm().
     {
         Dispatcher d;
         d.start(cpus, DispatcherOptions.perGroup());
@@ -182,7 +182,7 @@ bool runFeaturesTest()
         if (d.host.farms.length != d.host.groups.length) fail("perGroup on every processor");
         d.stop();
         d.start();
-        if (d.host.farms.length != d.host.groups.length) fail("start() is perGroup");
+        if (d.host.farms.length != 1) fail("start() is oneFarm");
         d.stop();
         auto s = counters();
         printf("features_test: counters follow\n");

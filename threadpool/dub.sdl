@@ -22,7 +22,7 @@ configuration "unittest" {
 	targetType "executable"
 	mainSourceFile "../tests/threadpool/unittest_main.d"
 	sourceFiles "../tests/threadpool/topology_parse.d" "../tests/threadpool/linux_topology_parse.d" "../tests/threadpool/resolution.d" \
-		"../tests/threadpool/synthetic_topology.d" "../tests/threadpool/host_plan.d"
+		"../tests/threadpool/synthetic_topology.d" "../tests/threadpool/host_plan.d" "../tests/threadpool/internal_unit.d"
 	stringImportPaths "../tests/threadpool"
 }
 
@@ -63,6 +63,8 @@ configuration "confine-test" {
 configuration "host-test" {
     targetType "executable"
     mainSourceFile "../tests/threadpool/host_live.d"
+    sourceFiles "../tests/threadpool/group_host_live.d"
+    importPaths "../tests/threadpool"
     versions "FarmHostTestHooks"
 }
 

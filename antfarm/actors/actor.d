@@ -62,6 +62,68 @@ else import core.atomic : pause;
 // Cost class of the public flush table: claims of 8 entries.
 private enum uint flushAvgCost = avgCostForChunk(8);
 
+// Intrusive MPSC Treiber stack helpers shared across antfarm.actors.
+package(antfarm.actors) void mpscPushWord(string nextField, T)(
+        ref shared size_t head, T* node) nothrow @nogc @system
+{
+    immutable replacement = cast(size_t) cast(void*) node;
+    auto observed = atomicLoad!(MemoryOrder.acq)(head);
+    while (true)
+    {
+        atomicStore!(MemoryOrder.raw)(__traits(getMember, node, nextField), observed);
+        if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(&head, observed, replacement))
+            return;
+        observed = atomicLoad!(MemoryOrder.acq)(head);
+    }
+}
+
+package(antfarm.actors) T* mpscDrainWordFifo(string nextField, T)(
+        ref shared size_t head) nothrow @nogc @system
+{
+    auto word = atomicExchange!(MemoryOrder.acq_rel)(&head, size_t.init);
+    T* ordered;
+    while (word != 0)
+    {
+        auto node = cast(T*) cast(void*) word;
+        word = atomicLoad!(MemoryOrder.raw)(__traits(getMember, node, nextField));
+        atomicStore!(MemoryOrder.raw)(__traits(getMember, node, nextField),
+            cast(size_t) cast(void*) ordered);
+        ordered = node;
+    }
+    return ordered;
+}
+
+package(antfarm.actors) void mpscPush(string hookPoint = "", T)(
+        ref shared(T*) head, T* node) nothrow @nogc @system
+{
+    auto observed = atomicLoad!(MemoryOrder.raw)(head);
+    while (true)
+    {
+        node.next = cast(T*) observed;
+        static if (hookPoint.length != 0)
+            version (AntfarmActorTestHooks)
+                actorTestPoint(__traits(getMember, ActorTestPoint, hookPoint), null);
+        if (cas!(MemoryOrder.rel, MemoryOrder.raw)(&head, observed, cast(shared(T)*) node))
+            return;
+        observed = atomicLoad!(MemoryOrder.raw)(head);
+    }
+}
+
+package(antfarm.actors) T* mpscDrainFifo(T)(ref shared(T*) head) nothrow @nogc @system
+{
+    if (atomicLoad!(MemoryOrder.raw)(head) is null) return null;
+    auto fresh = cast(T*) atomicExchange!(MemoryOrder.acq_rel)(&head, cast(shared(T)*) null);
+    T* fifo;
+    while (fresh !is null)
+    {
+        auto next = fresh.next;
+        fresh.next = fifo;
+        fifo = fresh;
+        fresh = next;
+    }
+    return fifo;
+}
+
 // ==== Section: allocator and result enums ====
 /// Non-GC allocation policy used for the runtime, stable slots, and actor
 /// state. `deallocate` must match `allocate`; both may be backed by an arena,
@@ -441,41 +503,37 @@ struct ActorInboxNode
         return cast(T*) payload;
     }
 
+    private void finish(ActorNodeOutcome outcome, string notOwnedMsg, uint code = 0)
+        nothrow @nogc @system
+    {
+        if (atomicLoad!(MemoryOrder.raw)(state_) != inboxNodeProcessing)
+            fatal(notOwnedMsg);
+        if (code > 0xFF_FFFF)
+            fatal("actor inbox node failure code out of range");
+        completion_ = (code << 8) | cast(uint) outcome;
+        version (AntfarmActorTestHooks)
+            actorTestPoint(ActorTestPoint.actorNodeBeforeCompletionStore, &this);
+        atomicStore!(MemoryOrder.rel)(state_, inboxNodeFree);
+    }
+
     /// Return a node handed to the actor by `ActorContext.popInbox` to its
     /// caller-defined free state. Read/process payload fields before this
     /// release; another producer may reuse them after observing availability.
     void complete() nothrow @nogc @system
     {
-        if (atomicLoad!(MemoryOrder.raw)(state_) != inboxNodeProcessing)
-            fatal("complete actor inbox node not owned by actor");
-        completion_ = cast(uint) ActorNodeOutcome.completed;
-        version (AntfarmActorTestHooks)
-            actorTestPoint(ActorTestPoint.actorNodeBeforeCompletionStore, &this);
-        atomicStore!(MemoryOrder.rel)(state_, inboxNodeFree);
+        finish(ActorNodeOutcome.completed, "complete actor inbox node not owned by actor");
     }
 
     /// Return a processing node with a domain failure code of at most 24 bits.
     void fail(uint code) nothrow @nogc @system
     {
-        if (atomicLoad!(MemoryOrder.raw)(state_) != inboxNodeProcessing)
-            fatal("fail actor inbox node not owned by actor");
-        if (code > 0xFF_FFFF)
-            fatal("actor inbox node failure code out of range");
-        completion_ = (code << 8) | cast(uint) ActorNodeOutcome.failed;
-        version (AntfarmActorTestHooks)
-            actorTestPoint(ActorTestPoint.actorNodeBeforeCompletionStore, &this);
-        atomicStore!(MemoryOrder.rel)(state_, inboxNodeFree);
+        finish(ActorNodeOutcome.failed, "fail actor inbox node not owned by actor", code);
     }
 
     /// Return a processing node as cancelled, with code zero.
     void cancel() nothrow @nogc @system
     {
-        if (atomicLoad!(MemoryOrder.raw)(state_) != inboxNodeProcessing)
-            fatal("cancel actor inbox node not owned by actor");
-        completion_ = cast(uint) ActorNodeOutcome.cancelled;
-        version (AntfarmActorTestHooks)
-            actorTestPoint(ActorTestPoint.actorNodeBeforeCompletionStore, &this);
-        atomicStore!(MemoryOrder.rel)(state_, inboxNodeFree);
+        finish(ActorNodeOutcome.cancelled, "cancel actor inbox node not owned by actor");
     }
 
     // The completion variants that also schedule the sender: the release
@@ -746,46 +804,32 @@ static assert(ActorSlot.alignof == 64);
 ///     docs/guide/public-actors.md (waking, sending and retirement)
 struct ActorHandle(T)
 {
-    package ActorSlot* slot_;
-    package ulong generation_;
+    private ActorErasedHandle inner_;
+
+    package @property ActorSlot* slot_() const pure nothrow @nogc @system
+    { return cast(ActorSlot*) inner_.slot_; }
+    package @property ulong generation_() const pure nothrow @nogc @safe
+    { return inner_.generation_; }
 
     /// True for a non-default handle. Does not check liveness; wake/send on
     /// a reclaimed or recycled actor report staleHandle.
-    @property bool valid() const pure nothrow @nogc @safe
-    {
-        return slot_ !is null && generation_ != 0;
-    }
+    @property bool valid() const pure nothrow @nogc @safe { return inner_.valid; }
 
     /// The generation this handle addresses; matches ActorOwner.generation
     /// of the owner it was derived from.
-    @property ulong generation() const pure nothrow @nogc @safe
-    {
-        return generation_;
-    }
+    @property ulong generation() const pure nothrow @nogc @safe { return inner_.generation; }
 
     /// Schedule this actor. Thread-safe; never fatal. Actors reserved by a
     /// wave report waveOwned until the wave finishes.
-    ActorWakeResult wake() nothrow @nogc @system
-    {
-        return wakeActor(slot_, generation_);
-    }
+    ActorWakeResult wake() nothrow @nogc @system { return inner_.wake(); }
 
     /// Submit one caller-owned interaction and schedule this actor. A
     /// successful result transfers the node to the actor until it completes
     /// or explicitly assumes responsibility for the node storage.
-    ActorSendResult send(ActorInboxNode* node) nothrow @nogc @system
-    {
-        return sendActor(slot_, generation_, node);
-    }
+    ActorSendResult send(ActorInboxNode* node) nothrow @nogc @system { return inner_.send(node); }
 
     /// Copy this non-owning capability into its resident, type-erased form.
-    @property ActorErasedHandle erased() pure nothrow @nogc @system
-    {
-        ActorErasedHandle result;
-        result.slot_ = slot_;
-        result.generation_ = generation_;
-        return result;
-    }
+    @property ActorErasedHandle erased() pure nothrow @nogc @system { return inner_; }
 }
 
 /// Copyable, non-owning actor capability whose ABI does not depend on `T`.
@@ -844,7 +888,19 @@ struct ActorErasedOwner
             fatal("overwrite live ActorErasedOwner");
         slot_ = src.slot_;
         generation_ = src.generation_;
+        // `src` is a by-value parameter: leave it inert for its destructor.
+        src.slot_ = null;
+        src.generation_ = 0;
         return this;
+    }
+
+    version (assert)
+    ~this() nothrow @nogc @trusted
+    {
+        if (slot_ !is null)
+            fprintf(stderr, "antfarm warning: ActorErasedOwner dropped without "
+                ~ "reclaim (slot %p, generation %llu); call reclaim() or "
+                ~ "leak()\n", cast(void*) slot_, cast(ulong) generation_);
     }
 
     /// True while this owner still holds its actor generation.
@@ -893,6 +949,13 @@ struct ActorErasedOwner
     {
         return reclaimActor(slot_, generation_);
     }
+
+    /// Same contract as ActorOwner.leak.
+    void leak() pure nothrow @nogc @safe
+    {
+        slot_ = null;
+        generation_ = 0;
+    }
 }
 
 /// Move-only authority for retiring and reclaiming one actor generation.
@@ -910,8 +973,7 @@ struct ActorErasedOwner
 ///     drain and shutdown obligations)
 struct ActorOwner(T)
 {
-    private ActorSlot* slot_;
-    private ulong generation_;
+    private ActorErasedOwner inner_;
 
     /// Copying is disabled: transfer ownership with an explicit `move`.
     @disable this(ref typeof(this));
@@ -920,13 +982,9 @@ struct ActorOwner(T)
     /// Overwriting a live owner is fatal.
     ref ActorOwner opAssign(ActorOwner src) nothrow @nogc @system
     {
-        if (slot_ !is null)
+        if (inner_.slot_ !is null)
             fatal("overwrite live ActorOwner");
-        slot_ = src.slot_;
-        generation_ = src.generation_;
-        // `src` is a by-value parameter: leave it inert for its destructor.
-        src.slot_ = null;
-        src.generation_ = 0;
+        inner_ = move(src.inner_);
         return this;
     }
 
@@ -938,24 +996,23 @@ struct ActorOwner(T)
     version (assert)
     ~this() nothrow @nogc @trusted
     {
-        if (slot_ !is null)
+        if (inner_.slot_ !is null)
+        {
             fprintf(stderr, "antfarm warning: ActorOwner dropped without "
                 ~ "reclaim (slot %p, generation %llu); call reclaim() or "
-                ~ "leak()\n", cast(void*) slot_, cast(ulong) generation_);
+                ~ "leak()\n", cast(void*) inner_.slot_, cast(ulong) inner_.generation_);
+            inner_.leak();
+        }
     }
 
     /// True while this owner still holds its actor generation.
-    @property bool valid() const pure nothrow @nogc @safe
-    {
-        return slot_ !is null && generation_ != 0;
-    }
+    @property bool valid() const pure nothrow @nogc @safe { return inner_.valid; }
 
     /// A copyable, non-owning submission capability for this generation.
     @property ActorHandle!T handle() pure nothrow @nogc @system
     {
         ActorHandle!T result;
-        result.slot_ = slot_;
-        result.generation_ = generation_;
+        result.inner_ = inner_.handle;
         return result;
     }
 
@@ -969,15 +1026,12 @@ struct ActorOwner(T)
     ActorRetireResult requestRetire(
             ActorRetireMode mode = ActorRetireMode.drain) nothrow @nogc @system
     {
-        return requestActorRetire(slot_, generation_, mode);
+        return inner_.requestRetire(mode);
     }
 
     /// True once this generation has reached RETIRED: accepted work drained
     /// or cancelled and every sender's final signal joined.
-    @property bool retired() const nothrow @nogc @system
-    {
-        return actorRetired(slot_, generation_);
-    }
+    @property bool retired() const nothrow @nogc @system { return inner_.retired; }
 
     /// Deallocate POD state storage and make the stable slot available to a
     /// new generation. The owner is invalidated on success.
@@ -985,19 +1039,11 @@ struct ActorOwner(T)
     {
         static assert(__traits(isPOD, T),
             "antfarm actors currently support POD actor state only");
-        return reclaimActor(slot_, generation_);
+        return inner_.reclaim();
     }
 
     /// Transfer the unique owner into the resident, type-erased form.
-    ActorErasedOwner intoErased() nothrow @nogc @system
-    {
-        ActorErasedOwner result;
-        result.slot_ = slot_;
-        result.generation_ = generation_;
-        slot_ = null;
-        generation_ = 0;
-        return result;
-    }
+    ActorErasedOwner intoErased() nothrow @nogc @system { return move(inner_); }
 
     /// Give up ownership without reclaiming. The actor's slot and state are
     /// leaked on purpose and stay allocated until the runtime itself is
@@ -1005,11 +1051,7 @@ struct ActorOwner(T)
     /// where reclaim is impossible, such as after `FarmHost.abandon()` or a
     /// worker failure. Assertion builds otherwise report a live owner
     /// dropped at scope exit. The owner is invalid afterwards.
-    void leak() pure nothrow @nogc @safe
-    {
-        slot_ = null;
-        generation_ = 0;
-    }
+    void leak() pure nothrow @nogc @safe { inner_.leak(); }
 }
 
 /// Non-owning creation adapter suitable for passing across a resident engine
@@ -1228,13 +1270,9 @@ align(64) struct ActorRuntime
                 nothrow @nogc @system),
             "actor handler must be void function(scope ref ActorBorrow!T, scope ref ActorContext) nothrow @nogc @system");
 
-        auto erased = createActorErased(cast(const(void)*) &initial,
-            T.sizeof, T.alignof, &actorDispatch!(T, handler));
         ActorOwner!T result;
-        result.slot_ = erased.slot_;
-        result.generation_ = erased.generation_;
-        erased.slot_ = null;
-        erased.generation_ = 0;
+        result.inner_ = createActorErased(cast(const(void)*) &initial,
+            T.sizeof, T.alignof, &actorDispatch!(T, handler));
         return move(result);
     }
 
@@ -1411,13 +1449,13 @@ public:
     /// invalid after runtime destruction.
     void destroy() nothrow @nogc @system
     {
-        if (atomicLoad!(MemoryOrder.acq)(liveCount) != 0
-                || atomicLoad!(MemoryOrder.acq)(freeSlotGate) != 0)
-            fatal("destroy actor runtime with live actors");
-        if (atomicLoad!(MemoryOrder.acq)(readyCount) != 0
-            || atomicLoad!(MemoryOrder.acq)(readyHeadWord) != 0
-            || readyCarryWord != 0)
+        if (!quiescent)
+        {
+            if (atomicLoad!(MemoryOrder.acq)(liveCount) != 0
+                    || atomicLoad!(MemoryOrder.acq)(freeSlotGate) != 0)
+                fatal("destroy actor runtime with live actors");
             fatal("destroy actor runtime with queued actors");
+        }
         auto savedAllocator = allocator;
         auto savedSlots = slots;
         immutable savedCapacity = capacity_;
@@ -1489,20 +1527,30 @@ private:
 
     void pushReady(ActorSlot* slot) nothrow @nogc @system
     {
-        immutable replacement = cast(size_t) cast(void*) slot;
         // Count before publishing the node so a fast flusher cannot detach it
         // and decrement an as-yet-unincremented count. A transient overcount
         // while the link CAS is in flight is harmless.
         atomicFetchAdd!(MemoryOrder.rel)(readyCount, 1UL);
-        auto observed = atomicLoad!(MemoryOrder.acq)(readyHeadWord);
-        while (true)
-        {
-            atomicStore!(MemoryOrder.raw)(slot.queueNextWord, observed);
-            if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
-                    &readyHeadWord, observed, replacement))
-                return;
-            observed = atomicLoad!(MemoryOrder.acq)(readyHeadWord);
-        }
+        mpscPushWord!"queueNextWord"(readyHeadWord, slot);
+    }
+
+    // Gate before inbox: a closed gate with no reservation joins every accepted
+    // sender's push, so an empty inbox read after it is final. The lifecycle
+    // CAS cannot stand in for that order: a sender whose signal finds PENDING
+    // already set rewrites the same value, and the CAS succeeds over it.
+    static bool canRetireNow(string hookPoint)(ActorSlot* slot, bool retiring,
+            out bool hasInbox) nothrow @nogc @system
+    {
+        immutable gate = retiring
+            ? atomicLoad!(MemoryOrder.acq)(slot.submissionGate) : 0;
+        version (AntfarmActorTestHooks)
+            if (retiring)
+                actorTestPoint(__traits(getMember, ActorTestPoint, hookPoint), null);
+        hasInbox = slot.inboxCarryWord != 0
+            || atomicLoad!(MemoryOrder.acq)(slot.inboxHeadWord) != 0;
+        return retiring && !hasInbox
+            && (gate & submissionClosedBit) != 0
+            && (gate & submissionCountMask) == 0;
     }
 
     void enter(ActorSlot* slot, ulong generation) nothrow @nogc @system
@@ -1517,47 +1565,25 @@ private:
                 return;
             }
             immutable retiring = (observed & retireBit) != 0;
-            // Gate before inbox: a closed gate with no reservation joins
-            // every accepted sender's push, so an empty inbox read after it
-            // is final. The lifecycle CAS cannot stand in for that order: a
-            // sender whose signal finds PENDING already set rewrites the
-            // same value, and the CAS succeeds over it.
-            immutable gate = retiring
-                ? atomicLoad!(MemoryOrder.acq)(slot.submissionGate) : 0;
-            version (AntfarmActorTestHooks)
-                if (retiring)
-                    actorTestPoint(ActorTestPoint.retirementEntryGateObserved,
-                        null);
-            immutable hasInbox = slot.inboxCarryWord != 0
-                || atomicLoad!(MemoryOrder.acq)(slot.inboxHeadWord) != 0;
+            bool hasInbox;
+            immutable canRetire = canRetireNow!"retirementEntryGateObserved"(
+                slot, retiring, hasInbox);
             if (retiring && !hasInbox)
             {
-                if ((gate & submissionClosedBit) != 0
-                    && (gate & submissionCountMask) == 0)
+                immutable nextPhase = canRetire ? phaseRetired : phaseScheduled;
+                immutable replacement = lifecycleWord(generation, nextPhase)
+                    | (observed & ownerOpBit)
+                    | (canRetire ? 0 : observed & retireModeMask);
+                if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
+                        &slot.lifecycle, observed, replacement))
                 {
-                    immutable retiredWord = lifecycleWord(
-                        generation, phaseRetired) | (observed & ownerOpBit);
-                    if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
-                            &slot.lifecycle, observed, retiredWord))
-                        return;
-                }
-                else
-                {
-                    immutable scheduledWord = lifecycleWord(
-                        generation, phaseScheduled)
-                        | (observed & retainedMask);
-                    if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
-                            &slot.lifecycle, observed, scheduledWord))
-                    {
-                        pushReady(slot);
-                        return;
-                    }
+                    if (!canRetire) pushReady(slot);
+                    return;
                 }
             }
             else
             {
-                immutable runningWord = lifecycleWord(
-                    generation, phaseRunning)
+                immutable runningWord = lifecycleWord(generation, phaseRunning)
                     | (observed & retainedMask);
                 if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
                         &slot.lifecycle, observed, runningWord))
@@ -1597,28 +1623,13 @@ private:
                 return;
             }
             immutable mustRetire = (observed & retireBit) != 0;
-            // Gate before inbox, as at entry.
-            immutable gate = mustRetire
-                ? atomicLoad!(MemoryOrder.acq)(slot.submissionGate) : 0;
-            version (AntfarmActorTestHooks)
-                if (mustRetire)
-                    actorTestPoint(ActorTestPoint.retirementExitGateObserved,
-                        null);
-            immutable hasInbox = slot.inboxCarryWord != 0
-                || atomicLoad!(MemoryOrder.acq)(slot.inboxHeadWord) != 0;
-            ulong nextPhase;
-            if (mustRetire)
-            {
-                immutable canRetire = (gate & submissionClosedBit) != 0
-                    && (gate & submissionCountMask) == 0 && !hasInbox;
-                nextPhase = canRetire ? phaseRetired : phaseScheduled;
-            }
-            else
-            {
-                immutable mustRepublish = context.republish_
-                    || (observed & pendingBit) != 0 || hasInbox;
-                nextPhase = mustRepublish ? phaseScheduled : phaseIdle;
-            }
+            bool hasInbox;
+            immutable canRetire = canRetireNow!"retirementExitGateObserved"(
+                slot, mustRetire, hasInbox);
+            immutable nextPhase = mustRetire
+                ? (canRetire ? phaseRetired : phaseScheduled)
+                : ((context.republish_ || (observed & pendingBit) != 0 || hasInbox)
+                    ? phaseScheduled : phaseIdle);
             immutable replacement = lifecycleWord(generation, nextPhase)
                 | (observed & ownerOpBit)
                 | (nextPhase != phaseRetired ? observed & retireModeMask : 0);
@@ -2006,16 +2017,7 @@ private void releaseSubmission(ActorSlot* slot) nothrow @nogc @system
 private void pushInbox(ActorSlot* slot, ActorInboxNode* node)
     nothrow @nogc @system
 {
-    immutable replacement = cast(size_t) cast(void*) node;
-    auto observed = atomicLoad!(MemoryOrder.acq)(slot.inboxHeadWord);
-    while (true)
-    {
-        atomicStore!(MemoryOrder.raw)(node.nextWord_, observed);
-        if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
-                &slot.inboxHeadWord, observed, replacement))
-            return;
-        observed = atomicLoad!(MemoryOrder.acq)(slot.inboxHeadWord);
-    }
+    mpscPushWord!"nextWord_"(slot.inboxHeadWord, node);
 }
 
 private ActorSendResult sendActor(ActorSlot* slot, ulong generation,
@@ -2063,20 +2065,7 @@ private ActorInboxNode* popInboxNode(ActorSlot* slot,
         ref ActorInboxNode* local) nothrow @nogc @system
 {
     if (local is null)
-    {
-        auto word = atomicExchange!(MemoryOrder.acq_rel)(
-            &slot.inboxHeadWord, size_t.init);
-        ActorInboxNode* ordered;
-        while (word != 0)
-        {
-            auto node = cast(ActorInboxNode*) cast(void*) word;
-            word = atomicLoad!(MemoryOrder.raw)(node.nextWord_);
-            atomicStore!(MemoryOrder.raw)(node.nextWord_,
-                cast(size_t) cast(void*) ordered);
-            ordered = node;
-        }
-        local = ordered;
-    }
+        local = mpscDrainWordFifo!("nextWord_", ActorInboxNode)(slot.inboxHeadWord);
     if (local is null) return null;
     auto result = local;
     local = cast(ActorInboxNode*) cast(void*)
@@ -2131,6 +2120,29 @@ package bool reserveActorWavePayload(bool erased = false)(ActorSlot* slot, ulong
     return true;
 }
 
+private bool exitWaveScheduled(ActorSlot* slot, ulong generation, string lostMsg)
+    nothrow @nogc @system
+{
+    auto observed = atomicLoad!(MemoryOrder.acq)(slot.lifecycle);
+    while (true)
+    {
+        if (wordGeneration(observed) != generation
+                || wordPhase(observed) != phaseScheduled)
+            fatal(lostMsg);
+        immutable interrupted = (observed & (retireBit | pendingBit)) != 0;
+        immutable replacement = lifecycleWord(generation,
+            interrupted ? phaseScheduled : phaseIdle)
+            | (observed & retainedMask);
+        if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
+                &slot.lifecycle, observed, replacement))
+        {
+            if (interrupted) slot.runtime.pushReady(slot);
+            return interrupted;
+        }
+        observed = atomicLoad!(MemoryOrder.acq)(slot.lifecycle);
+    }
+}
+
 /// Undo a wave reservation that the Farm did not accept. A wake, send, or
 /// retirement racing the reservation is materialized onto the autonomous
 /// ready queue instead of being lost.
@@ -2147,26 +2159,8 @@ package void cancelActorWavePayload(ActorSlot* slot, ulong generation,
         slot.waveNext = null;
         atomicStore!(MemoryOrder.rel)(slot.waveOwnerWord, size_t.init);
     }
-    auto observed = atomicLoad!(MemoryOrder.acq)(slot.lifecycle);
-    bool queue;
-    while (true)
-    {
-        if (wordGeneration(observed) != generation
-                || wordPhase(observed) != phaseScheduled)
-            fatal("cancel actor wave payload lost reservation");
-        immutable interrupted = (observed & (retireBit | pendingBit)) != 0;
-        immutable replacement = lifecycleWord(generation,
-            interrupted ? phaseScheduled : phaseIdle)
-            | (observed & retainedMask);
-        if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
-                &slot.lifecycle, observed, replacement))
-        {
-            queue = interrupted;
-            break;
-        }
-        observed = atomicLoad!(MemoryOrder.acq)(slot.lifecycle);
-    }
-    if (queue) slot.runtime.pushReady(slot);
+    cast(void) exitWaveScheduled(slot, generation,
+        "cancel actor wave payload lost reservation");
 }
 
 /// Release membership after the aggregate wave has joined every table. This
@@ -2221,28 +2215,9 @@ package bool dispatchActorWavePayload(T, alias operation, Args...)(ActorSlot* sl
         operation(borrow);
     }
 
-    observed = atomicLoad!(MemoryOrder.acq)(slot.lifecycle);
-    bool queue;
-    while (true)
-    {
-        if (wordGeneration(observed) != generation
-                || wordPhase(observed) != phaseScheduled)
-            fatal("actor wave operation lost reservation");
-        immutable interrupted = (observed & (retireBit | pendingBit)) != 0;
-        clean = clean && !interrupted;
-        immutable replacement = lifecycleWord(generation,
-            interrupted ? phaseScheduled : phaseIdle)
-            | (observed & retainedMask);
-        if (cas!(MemoryOrder.acq_rel, MemoryOrder.acq)(
-                &slot.lifecycle, observed, replacement))
-        {
-            queue = interrupted;
-            break;
-        }
-        observed = atomicLoad!(MemoryOrder.acq)(slot.lifecycle);
-    }
-    if (queue) slot.runtime.pushReady(slot);
-    return clean;
+    immutable interrupted = exitWaveScheduled(slot, generation,
+        "actor wave operation lost reservation");
+    return clean && !interrupted;
 }
 
 private void actorDispatch(T, alias handler)(

@@ -147,6 +147,30 @@ T forkJoinReduce(alias fn, alias combine, R, T)(R source, T seed, size_t grain =
 
 // ---------------------------------------------------------------------------
 
+private F* allocBinarySplit(F, alias childRun)(F* f, size_t n, void* pool) nothrow @nogc @system
+{
+    auto kids = allocFrames!F(2);
+    if (kids is null) fatal("forkjoin: frame allocation failed");
+    immutable mid = n / 2;
+    kids[0] = F.init;
+    kids[0].slice = f.slice[0 .. mid];
+    kids[0].pool = pool;
+    kids[0].node.run = &childRun;
+    kids[1] = F.init;
+    kids[1].slice = f.slice[mid .. n];
+    kids[1].pool = pool;
+    kids[1].node.run = &childRun;
+    return kids;
+}
+
+private Node* forkPair(F)(Node* parent, F* kids,
+    Node* function(Node*) nothrow @nogc @system joinFn) nothrow @nogc @system
+{
+    parent.join = joinFn;
+    Node*[2] nodes = [&kids[0].node, &kids[1].node];
+    return fork(parent, nodes[]);
+}
+
 private struct Pool(S, T, alias leaf, alias join)
 {
     void* ctx;
@@ -165,23 +189,11 @@ private struct Pool(S, T, alias leaf, alias join)
             else leaf(f.slice, p.ctx, f.acc);
             return complete(node);
         }
-        auto kids = allocFrames!F(2);
-        if (kids is null) fatal("forkjoin: frame allocation failed");
-        immutable mid = n / 2;
-        kids[0] = F.init;
-        kids[0].slice = f.slice[0 .. mid];
-        kids[0].pool = p;
-        kids[0].node.run = &run;
-        kids[1] = F.init;
-        kids[1].slice = f.slice[mid .. n];
-        kids[1].pool = p;
-        kids[1].node.run = &run;
-        f.node.join = &joinKids;
+        auto kids = allocBinarySplit!(F, run)(f, n, p);
         // The kids pointer travels in the parent's own slice slot: a parent
         // that forked no longer needs its slice.
         *cast(F**) &f.slice = kids;
-        Node*[2] nodes = [&kids[0].node, &kids[1].node];
-        return fork(node, nodes[]);
+        return forkPair(node, kids, &joinKids);
     }
 
     static Node* joinKids(Node* node) nothrow @nogc @system
@@ -226,21 +238,9 @@ private struct ScanPool(P, T, alias fn, alias combine)
             }
             return complete(node);
         }
-        auto kids = allocFrames!F(2);
-        if (kids is null) fatal("forkjoin: frame allocation failed");
-        immutable mid = n / 2;
-        kids[0] = F.init;
-        kids[0].slice = f.slice[0 .. mid];
-        kids[0].pool = p;
-        kids[0].node.run = &run1;
-        kids[1] = F.init;
-        kids[1].slice = f.slice[mid .. n];
-        kids[1].pool = p;
-        kids[1].node.run = &run1;
+        auto kids = allocBinarySplit!(F, run1)(f, n, p);
         f.kids = kids;
-        f.node.join = &join1;
-        Node*[2] nodes = [&kids[0].node, &kids[1].node];
-        return fork(node, nodes[]);
+        return forkPair(node, kids, &join1);
     }
 
     static Node* join1(Node* node) nothrow @nogc @system
@@ -271,9 +271,7 @@ private struct ScanPool(P, T, alias fn, alias combine)
         kids[0].node.run = &run2;
         kids[1].node = Node.init;
         kids[1].node.run = &run2;
-        f.node.join = &join2;
-        Node*[2] nodes = [&kids[0].node, &kids[1].node];
-        return fork(node, nodes[]);
+        return forkPair(node, kids, &join2);
     }
 
     static Node* join2(Node* node) nothrow @nogc @system

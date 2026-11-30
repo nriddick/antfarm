@@ -1,17 +1,18 @@
 module ant_fibers.event_tests;
 
-import antfarm;
 import ant_fibers.scheduler;
-import core.thread : Thread;
-import core.time : MonoTime, hours, msecs;
+import core.atomic : atomicFetchAdd, atomicLoad, atomicStore;
+import core.time : hours, msecs;
+import test_rig : Rig;
 
-/// FiberEvent wake ownership. An auto-reset `set` wakes one waiter; a woken
-/// waiter that is cancelled passes the wake on; a registration recheck that
-/// consumed the posted state refunds it when cancellation follows, waking a
-/// waiter that re-parked meanwhile. One driver thread controls FIFO
+/// FiberEvent basic waits and wake ownership. An auto-reset `set` wakes one
+/// waiter; a woken waiter that is cancelled passes the wake on; a registration
+/// recheck that consumed the posted state refunds it when cancellation follows,
+/// waking a waiter that re-parked meanwhile. One driver thread controls FIFO
 /// activation, so no worker can resume a waiter mid-schedule.
 void eventCancellationSmoke()
 {
+    basicEventWaits();
     oneWakePerSet();
     wokenWaiterCancelledPassesOn();
     registrationConsumeRefund(false, false);
@@ -22,61 +23,53 @@ void eventCancellationSmoke()
     timedEventWaits();
 }
 
-private struct Rig
+private void basicEventWaits()
 {
-    AntFarm* farm;
-    FiberDomain domain;
-    Token token;
-    ConsumerView view;
+    Rig rig;
+    rig.open();
+    scope (exit) rig.close();
+    auto domain = rig.domain;
 
-    void open()
-    {
-        farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                              DEFAULT_SMALL_TABLE_THRESHOLD, false);
-        domain = new FiberDomain(farm);
-        token = farm.registerProducer(Tier.small);
-        subscribeOrThrow(view, farm);
-    }
+    auto posted = new FiberEvent(domain);
+    shared uint ran;
+    domain.spawn({
+        posted.wait();
+        atomicFetchAdd(ran, 1u);
+    });
+    rig.drainUntil(1);
+    assert(domain.waiting == 1 && atomicLoad(ran) == 0);
+    posted.set();
+    rig.drainUntil();
+    assert(atomicLoad(ran) == 1);
+    assert(domain.retire() == 1);
 
-    void close()
-    {
-        domain.retire();
-        view.unsubscribe();
-        farm.unregisterProducer(token);
-        farm.destroy();
-    }
+    auto ready = new FiberEvent(domain);
+    ready.set();
+    atomicStore(ran, 0u);
+    domain.spawn({
+        ready.wait();
+        atomicFetchAdd(ran, 1u);
+    });
+    rig.drainUntil();
+    assert(atomicLoad(ran) == 1);
+    assert(domain.retire() == 1);
 
-    /// Flush the oldest activation and consume until `expected` has run.
-    void runOne(FiberTask expected)
-    {
-        immutable before = expected.resumeCount;
-        immutable deadline = MonoTime.currTime + msecs(2_000);
-        size_t flushed;
-        while (flushed == 0 && MonoTime.currTime < deadline)
-            flushed = domain.flush(token, 1);
-        assert(flushed == 1, "event test could not publish activation");
-        while (expected.resumeCount == before && MonoTime.currTime < deadline)
-        {
-            view.consumeNext();
-            Thread.yield();
-        }
-        assert(expected.resumeCount == before + 1,
-            "event test did not dispatch the expected FIFO waiter");
-    }
-
-    void drain()
-    {
-        immutable deadline = MonoTime.currTime + msecs(2_000);
-        while (!domain.drained && MonoTime.currTime < deadline)
-        {
-            domain.pollTimers();
-            domain.flush(token, 1);
-            view.consumeNext();
-            Thread.yield();
-        }
-        assert(domain.drained, "event test fibers did not finish");
-        assert(domain.waiting == 0 && domain.ready == 0);
-    }
+    auto gate = new FiberEvent(domain, FiberEventMode.manualReset);
+    shared uint manualRan;
+    domain.spawn({
+        gate.wait();
+        atomicFetchAdd(manualRan, 1u);
+    });
+    domain.spawn({
+        gate.wait();
+        atomicFetchAdd(manualRan, 1u);
+    });
+    rig.drainUntil(2);
+    assert(domain.waiting == 2);
+    gate.set();
+    rig.drainUntil();
+    assert(atomicLoad(manualRan) == 2);
+    assert(domain.retire() == 2);
 }
 
 private void oneWakePerSet()

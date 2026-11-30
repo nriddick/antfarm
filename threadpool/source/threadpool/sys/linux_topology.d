@@ -7,7 +7,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.file : dirEntries, exists, isDir, readText, SpanMode;
 import std.path : baseName, buildPath;
-import std.string : split, strip;
+import std.string : strip;
 
 import threadpool.os_scope : osScopeKeys;
 import threadpool.topology;
@@ -15,33 +15,17 @@ import threadpool.topology;
 /// Linux cpulist: "0-11", "0,6", "0-3,8-11". Empty / missing → no CPUs.
 ushort[] parseLinuxCpuList(const(char)[] s)
 {
-    ushort[] r;
-    if (s.length == 0) return r;
-    foreach (part; s.split(','))
+    if (s.length == 0) return null;
+    try
     {
-        auto t = part.strip;
-        if (t.length == 0) continue;
-        auto dash = indexOfDash(t);
-        if (dash < 0)
-        {
-            r ~= toU16(t);
-            continue;
-        }
-        auto a = toU32(t[0 .. dash]);
-        auto b = toU32(t[dash + 1 .. $]);
-        if (a > b)
-        {
-            auto tmp = a;
-            a = b;
-            b = tmp;
-        }
-        foreach (v; a .. b + 1)
-        {
-            if (v > ushort.max) break;
-            r ~= cast(ushort) v;
-        }
+        auto ids = parseCpuList(s);
+        auto r = new ushort[ids.length];
+        foreach (i, id; ids)
+            r[i] = id.lp;
+        return r;
     }
-    return r;
+    catch (CpuListException)
+        return null;
 }
 
 /// sysfs cache `size`: "32K", "16384K", "16M", or a bare byte count.
@@ -67,7 +51,7 @@ uint parseLinuxCacheSize(const(char)[] s)
         mul = 1024UL * 1024 * 1024;
         end--;
     }
-    auto n = toU64(s[0 .. end].strip);
+    auto n = parseInt!ulong(s[0 .. end], 0);
     auto bytes = n * mul;
     if (bytes > uint.max) return uint.max;
     return cast(uint) bytes;
@@ -109,17 +93,21 @@ TopologySnapshot parseSysfsTopology(
         SysfsCpu r;
         r.cpu = cpu;
         r.online = cpuIsOnline(cpuRoot, cpu);
-        r.core = parseU16(readTrim(buildPath(dir, "topology", "core_id")), cpu);
-        r.pkg = parseU16(readTrim(buildPath(dir, "topology", "physical_package_id")), 0);
+        r.core = parseInt!ushort(readTrim(buildPath(dir, "topology", "core_id")), cpu);
+        r.pkg = parseInt!ushort(readTrim(buildPath(dir, "topology", "physical_package_id")), 0);
         r.siblings = parseLinuxCpuList(readTrim(buildPath(dir, "topology", "thread_siblings_list")));
         if (r.siblings.length == 0)
             r.siblings = [cpu];
         if (auto cap = readTrim(buildPath(dir, "cpu_capacity")))
         {
             r.hasCapacity = true;
-            r.capacity = parseU32(cap);
+            r.capacity = parseInt!uint(cap);
         }
-        if (r.online) readCaches(dir, r);
+        if (r.online)
+        {
+            readCaches(dir, r);
+            r.perfRank = readPerfRank(dir);
+        }
         if (r.maxLine > maxLine) maxLine = r.maxLine;
         raws[i] = r;
     }
@@ -155,6 +143,7 @@ TopologySnapshot parseSysfsTopology(
         p.l3 = r.l3;
         p.efficiencyClass = classOf(r.cpu, r.hasCapacity, r.capacity, maxCap,
             mixedCap, useHybridLists, listedP, listedE);
+        p.perfRank = r.perfRank;
         procs[i] = p;
         idxOf[r.cpu] = i;
     }
@@ -274,29 +263,6 @@ TopologySnapshot discoverLinux()
         osScopeKeys());
 }
 
-private int indexOfDash(const(char)[] s)
-{
-    foreach (i, ch; s)
-        if (ch == '-')
-            return cast(int) i;
-    return -1;
-}
-
-private ushort toU16(const(char)[] s)
-{
-    return to!ushort(s.strip);
-}
-
-private uint toU32(const(char)[] s)
-{
-    return to!uint(s.strip);
-}
-
-private ulong toU64(const(char)[] s)
-{
-    return to!ulong(s.strip);
-}
-
 private string readTrim(string path)
 {
     if (path.length == 0 || !exists(path)) return null;
@@ -306,22 +272,14 @@ private string readTrim(string path)
         return null;
 }
 
-private ushort parseU16(string s, ushort def)
+private T parseInt(T)(const(char)[] s, T def = 0)
 {
+    s = s.strip;
     if (s.length == 0) return def;
     try
-        return to!ushort(s);
+        return to!T(s);
     catch (Exception)
         return def;
-}
-
-private uint parseU32(string s)
-{
-    if (s.length == 0) return 0;
-    try
-        return to!uint(s);
-    catch (Exception)
-        return 0;
 }
 
 private auto scanNumberedDirs(string root, string prefix, bool dirsOnly)
@@ -337,21 +295,12 @@ private auto scanNumberedDirs(string root, string prefix, bool dirsOnly)
 
 private ushort[] enumerateCpus(string cpuRoot)
 {
-    if (auto s = readTrim(buildPath(cpuRoot, "present")))
-    {
-        auto cpus = uniqueSorted(parseLinuxCpuList(s));
-        if (cpus.length) return cpus;
-    }
-    if (auto s = readTrim(buildPath(cpuRoot, "possible")))
-    {
-        auto cpus = uniqueSorted(parseLinuxCpuList(s));
-        if (cpus.length) return cpus;
-    }
-    if (auto s = readTrim(buildPath(cpuRoot, "online")))
-    {
-        auto cpus = uniqueSorted(parseLinuxCpuList(s));
-        if (cpus.length) return cpus;
-    }
+    foreach (name; ["present", "possible", "online"])
+        if (auto s = readTrim(buildPath(cpuRoot, name)))
+        {
+            auto cpus = uniqueSorted(parseLinuxCpuList(s));
+            if (cpus.length) return cpus;
+        }
 
     ushort[] cpus;
     if (!exists(cpuRoot) || !isDir(cpuRoot)) return cpus;
@@ -441,13 +390,13 @@ private void readCaches(string cpuDir, ref SysfsCpu r)
         auto name = baseName(e.name);
         if (name.length < 6 || name[0 .. 5] != "index") continue;
 
-        auto level = parseU16(readTrim(buildPath(e.name, "level")), 0);
+        auto level = parseInt!ushort(readTrim(buildPath(e.name, "level")), 0);
         auto typ = readTrim(buildPath(e.name, "type"));
         auto size = parseLinuxCacheSize(readTrim(buildPath(e.name, "size")));
-        auto line = parseU16(readTrim(buildPath(e.name, "coherency_line_size")), 0);
-        auto ways = parseU16(readTrim(buildPath(e.name, "ways_of_associativity")), 0);
+        auto line = parseInt!ushort(readTrim(buildPath(e.name, "coherency_line_size")), 0);
+        auto ways = parseInt!ushort(readTrim(buildPath(e.name, "ways_of_associativity")), 0);
         auto share = parseLinuxCpuList(readTrim(buildPath(e.name, "shared_cpu_list")));
-        auto id = parseU16(readTrim(buildPath(e.name, "id")), 0);
+        auto id = parseInt!ushort(readTrim(buildPath(e.name, "id")), 0);
         if (line > r.maxLine) r.maxLine = line;
         if (share.length == 0)
             share = [r.cpu];
@@ -492,6 +441,17 @@ private void readCaches(string cpuDir, ref SysfsCpu r)
     }
 }
 
+private uint readPerfRank(string cpuDir)
+{
+    foreach (rel; [["cpufreq", "amd_pstate_prefcore_ranking"], ["acpi_cppc", "highest_perf"]])
+        if (auto s = readTrim(buildPath(cpuDir, rel[0], rel[1])))
+        {
+            auto v = parseInt!uint(s, noPerfRank);
+            if (v != noPerfRank) return v;
+        }
+    return noPerfRank;
+}
+
 private struct SysfsCpu
 {
     ushort cpu;
@@ -500,6 +460,7 @@ private struct SysfsCpu
     ushort[] siblings;
     uint capacity;
     bool hasCapacity;
+    uint perfRank = noPerfRank;
     bool online;
     CacheInfo l1d, l1i, l2, l3;
     ushort[] l2Share;

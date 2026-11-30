@@ -219,7 +219,12 @@ private uint plainHostOptions(ref const af_host_options o) nothrow @nogc @system
             ~ "use the group host (af_group_start) for one Farm per group");
     return AF_OK;
 }
-package void toFarmHostOptions(ref const af_host_options o, ref FarmHostOptions options) nothrow @system
+package HostGroups hostGroupsOf(uint mode, uint index) nothrow @safe
+{
+    return mode == 0 ? HostGroups.automatic()
+        : mode == 1 ? HostGroups.all() : HostGroups.only(cast(ushort) index);
+}
+package void copyCommonHostOptions(O)(ref const af_host_options o, ref O options) nothrow @system
 {
     options.workers = o.workers;
     options.callerConsumes = o.caller_consumes != 0;
@@ -227,11 +232,6 @@ package void toFarmHostOptions(ref const af_host_options o, ref FarmHostOptions 
         o.caller_placement == 1 ? CallerPlacement.confine : CallerPlacement.pin;
     options.idle = cast(WorkerIdle) o.idle;
     options.idleTimeout = o.idle_timeout_ns == ulong.max ? Duration.max : dur!"nsecs"(cast(long) o.idle_timeout_ns);
-    options.waitTimeout = o.wait_timeout_ns == ulong.max ? Duration.max : dur!"nsecs"(cast(long) o.wait_timeout_ns);
-    options.maxEmitRounds = o.max_emit_rounds;
-    options.groups = o.group_mode == 0 ? HostGroups.automatic() : o.group_mode == 1 ? HostGroups.all()
-        : HostGroups.only(cast(ushort) o.group_index);
-    options.farmPerGroup = o.farm_per_group != 0;
     options.pool.skipSmtSiblings = o.skip_smt_siblings != 0;
     options.farm.ringMiB = o.ring_mib;
     options.farm.k = o.segments;
@@ -243,12 +243,32 @@ package void toFarmHostOptions(ref const af_host_options o, ref FarmHostOptions 
     options.farm.smallThreshold = o.small_table_threshold;
     options.farm.hugePages = o.huge_pages != 0;
 }
+package uint writeResolvedWorkers(W)(const(W)[] workers, af_processor* output,
+    size_t capacity, size_t* count, string fullMsg) nothrow @nogc @system
+{
+    *count = workers.length;
+    if (output is null && capacity == 0) return setError(AF_OK);
+    if (capacity < *count) return setError(AF_FULL, fullMsg);
+    // One entry per worker with its physical group. A worker has a
+    // processor of its own only when pinned; otherwise group and
+    // processor are 0xFFFF, as in `caller_processor`'s "none".
+    foreach (i, ref w; workers)
+        output[i] = w.pinned ? af_processor(w.processor.group, w.processor.lp, w.llcIndex, 0)
+            : af_processor(ushort.max, ushort.max, w.llcIndex, 0);
+    return setError(AF_OK);
+}
+package void toFarmHostOptions(ref const af_host_options o, ref FarmHostOptions options) nothrow @system
+{
+    copyCommonHostOptions(o, options);
+    options.waitTimeout = o.wait_timeout_ns == ulong.max ? Duration.max : dur!"nsecs"(cast(long) o.wait_timeout_ns);
+    options.maxEmitRounds = o.max_emit_rounds;
+    options.groups = hostGroupsOf(o.group_mode, o.group_index);
+    options.farmPerGroup = o.farm_per_group != 0;
+}
 private AttachmentRecord* newRecord(af_host* h) nothrow @nogc @system
 {
-    auto rec = cast(AttachmentRecord*) malloc(AttachmentRecord.sizeof);
+    auto rec = allocate!AttachmentRecord();
     if (rec is null) return null;
-    static immutable initial = AttachmentRecord.init; // a Token cannot be assigned
-    memcpy(rec, &initial, AttachmentRecord.sizeof);
     rec.host = h;
     rec.token.owner = h.farm;
     return rec;
@@ -398,9 +418,8 @@ uint af_host_create(const(af_host_options)* supplied, af_host** outHost)
     af_host_options o;
     if (auto status = hostOptionsFrom(supplied, o)) return status;
     if (auto status = plainHostOptions(o)) return status;
-    auto h = cast(af_host*) malloc(af_host.sizeof);
+    auto h = allocate!af_host();
     if (h is null) return setError(AF_ALLOCATION_FAILED, "host handle allocation failed");
-    *h = af_host.init;
     GC.addRange(h, af_host.sizeof); // C ownership must keep the D host GC-reachable.
     try
     {
@@ -593,17 +612,7 @@ uint af_host_resolve(const(af_host_options)* supplied, af_processor* output, siz
         FarmHostOptions options;
         toFarmHostOptions(o, options);
         auto res = FarmHost.resolve(options);
-        *count = res.workers.length;
-        if (output is null && capacity == 0) return setError(AF_OK);
-        if (capacity < *count) return setError(AF_FULL, "host resolution output too small");
-        auto topo = CacheAwarePool.topology();
-        // One entry per worker with its physical group. A worker has a
-        // processor of its own only when pinned; otherwise group and
-        // processor are 0xFFFF, as in `caller_processor`'s "none".
-        foreach (i, ref w; res.workers)
-            output[i] = w.pinned ? af_processor(w.processor.group, w.processor.lp, w.llcIndex, 0)
-                : af_processor(ushort.max, ushort.max, w.llcIndex, 0);
-        return setError(AF_OK);
+        return writeResolvedWorkers(res.workers, output, capacity, count, "host resolution output too small");
     }
     catch (Throwable e) { return exception(e); }
 }
@@ -624,27 +633,13 @@ uint af_host_summary(const(af_host)* h, char* output, size_t capacity, size_t* l
     }
     catch (Throwable e) { return exception(e); }
 }
-uint af_druntime_gc_collect()
+extern(D) private uint runGc(alias op)() nothrow @system
 {
     if (auto status = gcControl()) return status;
-    GC.collect();
+    op();
     return setError(AF_OK);
 }
-uint af_druntime_gc_minimize()
-{
-    if (auto status = gcControl()) return status;
-    GC.minimize();
-    return setError(AF_OK);
-}
-uint af_druntime_gc_enable()
-{
-    if (auto status = gcControl()) return status;
-    GC.enable();
-    return setError(AF_OK);
-}
-uint af_druntime_gc_disable()
-{
-    if (auto status = gcControl()) return status;
-    GC.disable();
-    return setError(AF_OK);
-}
+uint af_druntime_gc_collect() { return runGc!(GC.collect)(); }
+uint af_druntime_gc_minimize() { return runGc!(GC.minimize)(); }
+uint af_druntime_gc_enable() { return runGc!(GC.enable)(); }
+uint af_druntime_gc_disable() { return runGc!(GC.disable)(); }

@@ -8,19 +8,37 @@ import core.sys.posix.time : timespec;
 // Druntime does not declare futex(2). Numbers from asm/unistd.h.
 
 version (X86_64)
+{
     enum SYS_futex = 202;
+    enum SYS_gettid = 186;
+}
 else version (X86)
+{
     enum SYS_futex = 240;
+    enum SYS_gettid = 224;
+}
 else version (AArch64)
+{
     enum SYS_futex = 98;
+    enum SYS_gettid = 178;
+}
 else version (ARM)
+{
     enum SYS_futex = 240;
+    enum SYS_gettid = 224;
+}
 else version (PPC64)
+{
     enum SYS_futex = 221;
+    enum SYS_gettid = 207;
+}
 else version (RISCV64)
+{
     enum SYS_futex = 98;
+    enum SYS_gettid = 178;
+}
 else
-    static assert(0, "threadpool: SYS_futex is not defined for this architecture");
+    static assert(0, "threadpool: SYS_futex/SYS_gettid is not defined for this architecture");
 
 enum FUTEX_WAIT = 0;
 enum FUTEX_WAKE = 1;
@@ -56,4 +74,11 @@ int futexWake(shared(uint)* word, int waiters) @nogc nothrow
 {
     return cast(int) syscall(SYS_futex, cast(int*) word, FUTEX_WAKE_PRIVATE,
         waiters, null, null, 0);
+}
+
+/// Calling thread's Linux kernel thread ID (`gettid(2)`), or 0 on error.
+ulong currentOsThreadId() @nogc nothrow
+{
+    immutable tid = syscall(SYS_gettid);
+    return tid > 0 ? cast(ulong) tid : 0;
 }

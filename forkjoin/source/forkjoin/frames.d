@@ -31,6 +31,7 @@ module forkjoin.frames;
 import core.atomic;
 import core.stdc.stdlib : free, realloc;
 import core.stdc.string : memset;
+import antfarm : fatal;
 import antfarm.allocation : allocateAligned64;
 version (Windows)
 {
@@ -177,7 +178,7 @@ void releaseFrames() nothrow @nogc @system
 
 private void lock() nothrow @nogc @system
 {
-    while (!cas(&g_lock, false, true)) {}
+    while (!cas(&g_lock, false, true)) pause();
 }
 
 private void unlock() nothrow @nogc @system
@@ -226,14 +227,14 @@ private Slot* attach() nothrow @nogc @system
         }
     // Aligned, so the `align(64)` fields really start their own lines.
     auto s = cast(Slot*) allocateAligned64(Slot.sizeof);
-    if (s is null) assert(0, "forkjoin.frames: out of memory");
+    if (s is null) fatal("forkjoin.frames: out of memory");
     memset(s, 0, Slot.sizeof);
     atomicStore!(MemoryOrder.raw)(s.taken, true);
     if (g_slotCount == g_slots.length)
     {
         immutable cap = g_slots.length ? g_slots.length * 2 : 64;
         auto grown = cast(Slot**) realloc(g_slots.ptr, cap * (Slot*).sizeof);
-        if (grown is null) assert(0, "forkjoin.frames: out of memory");
+        if (grown is null) fatal("forkjoin.frames: out of memory");
         g_slots = grown[0 .. cap];
     }
     g_slots[g_slotCount++] = s;

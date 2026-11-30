@@ -74,16 +74,6 @@ static assert(cast(uint) ActorSendResult.nodeBusy == 5);
 static assert(cast(uint) ActorRetireMode.cancel == 1 && cast(uint) ActorRetireResult.staleOwner == 3);
 static assert(cast(uint) ActorReclaimResult.staleOwner == 2 && cast(uint) ActorNodeOutcome.cancelled == 2);
 
-private T* allocate(T)() nothrow @nogc @system
-{
-    auto p = cast(T*) malloc(T.sizeof);
-    if (p !is null)
-    {
-        static immutable initial = T.init;
-        memcpy(p, &initial, T.sizeof);
-    }
-    return p;
-}
 private void requireRuntime(const(af_actor_runtime)* r) nothrow @nogc @system
 {
     if (r is null || r.impl is null) fatal("C ABI null actor runtime");
@@ -101,17 +91,31 @@ private ActorErasedHandle handle(const(af_actor_handle)* h) nothrow @nogc @syste
     return h is null ? ActorErasedHandle.init :
         ActorErasedHandle(cast(ActorSlot*) h._slot, h._generation);
 }
-private void* customAllocate(void* context, size_t bytes, size_t alignment) nothrow @nogc @system
+package(antfarm) void* cAllocatorAlloc(string misalignMsg)(
+        const(af_actor_allocator)* a, size_t bytes, size_t alignment) nothrow @nogc @system
 {
-    auto r = cast(af_actor_runtime*) context;
-    auto p = r.allocator.allocate(r.allocator.context, bytes, alignment);
-    if (p !is null && cast(size_t) p % alignment) fatal("C ABI actor allocator returned misaligned storage");
+    auto p = (a !is null && a.allocate !is null)
+        ? a.allocate(cast(void*) a.context, bytes, alignment)
+        : ActorAllocator.cRuntime().allocate(null, bytes, alignment);
+    if (p !is null && cast(size_t) p % alignment) fatal(misalignMsg);
     return p;
 }
-private void customDeallocate(void* context, void* memory, size_t bytes, size_t alignment) nothrow @nogc @system
+package(antfarm) void cAllocatorFree(
+        const(af_actor_allocator)* a, void* memory, size_t bytes, size_t alignment) nothrow @nogc @system
 {
-    auto r = cast(af_actor_runtime*) context;
-    r.allocator.deallocate(r.allocator.context, memory, bytes, alignment);
+    if (a !is null && a.deallocate !is null)
+        a.deallocate(cast(void*) a.context, memory, bytes, alignment);
+    else
+        ActorAllocator.cRuntime().deallocate(null, memory, bytes, alignment);
+}
+package(antfarm) ActorAllocator makeCActorAllocator(string misalignMsg)(
+        af_actor_allocator* slot) nothrow @nogc @system
+{
+    static void* allocFn(void* ctx, size_t bytes, size_t alignment) nothrow @nogc @system
+    { return cAllocatorAlloc!misalignMsg(cast(const(af_actor_allocator)*) ctx, bytes, alignment); }
+    static void freeFn(void* ctx, void* mem, size_t bytes, size_t alignment) nothrow @nogc @system
+    { cAllocatorFree(cast(const(af_actor_allocator)*) ctx, mem, bytes, alignment); }
+    return ActorAllocator(slot, &allocFn, &freeFn);
 }
 private void dispatch(scope ref ActorErasedBorrow borrow, scope ref ActorContext ctx) nothrow @nogc @system
 {
@@ -125,7 +129,9 @@ private void dispatch(scope ref ActorErasedBorrow borrow, scope ref ActorContext
 
 private ActorAllocator runtimeAllocator(af_actor_runtime* r) nothrow @nogc @system
 {
-    return r.custom ? ActorAllocator(r, &customAllocate, &customDeallocate) : ActorAllocator.cRuntime();
+    return r.custom
+        ? makeCActorAllocator!"C ABI actor allocator returned misaligned storage"(&r.allocator)
+        : ActorAllocator.cRuntime();
 }
 private bool emptyOwner(const(af_actor_owner)* o) nothrow @nogc @system
 { return o._slot is null && o._generation == 0; }
@@ -220,8 +226,7 @@ uint createActorRuntime(af_farm* f, size_t capacity, const(af_actor_allocator)* 
     r.owned = owned;
     r.custom = a !is null;
     if (a !is null) r.allocator = af_actor_allocator(cast(void*) a.context, a.allocate, a.deallocate);
-    auto allocator = r.custom ? ActorAllocator(r, &customAllocate, &customDeallocate) : ActorAllocator.cRuntime();
-    r.impl = ActorRuntime.create(f.impl, capacity, allocator);
+    r.impl = ActorRuntime.create(f.impl, capacity, runtimeAllocator(r));
     if (r.impl is null) { free(r); return setError(AF_ALLOCATION_FAILED, "actor runtime allocation failed"); }
     if (owned) atomicOp!"+="(f.actorRuntimes, 1u);
     *output = r;
@@ -425,54 +430,47 @@ uint af_actor_reclaim(af_actor_runtime* r, af_actor_owner* o)
         *o = af_actor_owner.init;
     return reclaimBase + cast(uint) result;
 }
-af_actor_batch_result af_actor_wake_batch(af_actor_handle_span input, af_actor_result_span output)
+extern(D) private af_actor_batch_result runActorBatch(Elem, alias op, uint okA, uint okB, Span, Args...)(
+        Span input, af_actor_result_span output, string badSpanMsg, Args args) nothrow @nogc @system
 {
     if (output.count < input.count ||
-        !validSpan(input.data, input.stride, input.count, af_actor_handle.sizeof, af_actor_handle.alignof) ||
+        !validSpan(input.data, input.stride, input.count, Elem.sizeof, Elem.alignof) ||
         !validSpan(output.data, output.stride, output.count, uint.sizeof, uint.alignof))
-        return af_actor_batch_result(0, setError(AF_INVALID, "invalid actor wake span"));
+        return af_actor_batch_result(0, setError(AF_INVALID, badSpanMsg));
     size_t count;
     foreach (i; 0 .. input.count)
     {
-        auto result = af_actor_wake(element(input.data, input.stride, i));
+        auto elem = element(input.data, input.stride, i);
+        static if (Args.length == 0) immutable result = op(elem);
+        else static if (Args.length == 1) immutable result = op(args[0], elem);
+        else immutable result = op(args[0], elem, args[1]);
         *element(output.data, output.stride, i) = result;
-        if (result <= cast(uint) ActorWakeResult.coalesced) ++count;
+        if (result == okA || result == okB) ++count;
     }
     return af_actor_batch_result(count, setError(AF_OK));
+}
+af_actor_batch_result af_actor_wake_batch(af_actor_handle_span input, af_actor_result_span output)
+{
+    return runActorBatch!(af_actor_handle, af_actor_wake,
+        ActorWakeResult.queued, ActorWakeResult.coalesced)(input, output, "invalid actor wake span");
 }
 af_actor_batch_result af_actor_request_retire_batch(af_actor_runtime* r, af_actor_owner_span input,
         uint mode, af_actor_result_span output)
 {
-    if (r is null || r.impl is null || mode > 1 || output.count < input.count ||
-        !validSpan(input.data, input.stride, input.count, af_actor_owner.sizeof, af_actor_owner.alignof) ||
-        !validSpan(output.data, output.stride, output.count, uint.sizeof, uint.alignof))
+    if (r is null || r.impl is null || mode > 1)
         return af_actor_batch_result(0, setError(AF_INVALID, "invalid actor retirement span"));
-    size_t count;
-    foreach (i; 0 .. input.count)
-    {
-        auto result = af_actor_request_retire(r, element(input.data, input.stride, i), mode);
-        *element(output.data, output.stride, i) = result;
-        if (result == retireBase + cast(uint) ActorRetireResult.requested ||
-            result == retireBase + cast(uint) ActorRetireResult.alreadyRetired) ++count;
-    }
-    return af_actor_batch_result(count, setError(AF_OK));
+    return runActorBatch!(af_actor_owner, af_actor_request_retire,
+        retireBase + ActorRetireResult.requested, retireBase + ActorRetireResult.alreadyRetired)(
+        input, output, "invalid actor retirement span", r, mode);
 }
 af_actor_batch_result af_actor_reclaim_batch(af_actor_runtime* r, af_actor_owner_output_span input,
         af_actor_result_span output)
 {
-    if (r is null || r.impl is null || output.count < input.count ||
-        !validSpan(input.data, input.stride, input.count, af_actor_owner.sizeof, af_actor_owner.alignof) ||
-        !validSpan(output.data, output.stride, output.count, uint.sizeof, uint.alignof))
+    if (r is null || r.impl is null)
         return af_actor_batch_result(0, setError(AF_INVALID, "invalid actor reclaim span"));
-    size_t count;
-    foreach (i; 0 .. input.count)
-    {
-        auto result = af_actor_reclaim(r, element(input.data, input.stride, i));
-        *element(output.data, output.stride, i) = result;
-        if (result == reclaimBase + cast(uint) ActorReclaimResult.reclaimed ||
-            result == reclaimBase + cast(uint) ActorReclaimResult.staleOwner) ++count;
-    }
-    return af_actor_batch_result(count, setError(AF_OK));
+    return runActorBatch!(af_actor_owner, af_actor_reclaim,
+        reclaimBase + ActorReclaimResult.reclaimed, reclaimBase + ActorReclaimResult.staleOwner)(
+        input, output, "invalid actor reclaim span", r);
 }
 void af_actor_republish(af_actor_context* c) { requireContext(c); c.value.republish(); }
 void af_actor_retire_self(af_actor_context* c) { requireContext(c); c.value.retire(); }
@@ -504,32 +502,23 @@ uint af_actor_message_failure(const(af_actor_message)* m) { requireMessage(m); r
 void af_actor_message_complete(af_actor_message* m) { requireMessage(m); m.value.complete(); }
 void af_actor_message_fail(af_actor_message* m, uint code) { requireMessage(m); m.value.fail(code); }
 void af_actor_message_cancel(af_actor_message* m) { requireMessage(m); m.value.cancel(); }
-uint af_actor_message_complete_and_wake(af_actor_message* m, const(af_actor_handle)* sender)
+extern(D) private uint finishAndWake(string method, Args...)(
+        af_actor_message* m, const(af_actor_handle)* sender, Args args) nothrow @nogc @system
 {
     requireMessage(m);
     // Snapshot before completion: sender may itself be stored in the payload
     // that another thread frees as soon as the node's release is observed.
     auto target = handle(sender);
-    m.value.complete();
+    __traits(getMember, m.value, method)(args);
     version (AntfarmCActorTestHooks) if (afterCompletion !is null) afterCompletion();
     return cast(uint) target.wake();
 }
+uint af_actor_message_complete_and_wake(af_actor_message* m, const(af_actor_handle)* sender)
+{ return finishAndWake!"complete"(m, sender); }
 uint af_actor_message_fail_and_wake(af_actor_message* m, uint code, const(af_actor_handle)* sender)
-{
-    requireMessage(m);
-    auto target = handle(sender);
-    m.value.fail(code);
-    version (AntfarmCActorTestHooks) if (afterCompletion !is null) afterCompletion();
-    return cast(uint) target.wake();
-}
+{ return finishAndWake!"fail"(m, sender, code); }
 uint af_actor_message_cancel_and_wake(af_actor_message* m, const(af_actor_handle)* sender)
-{
-    requireMessage(m);
-    auto target = handle(sender);
-    m.value.cancel();
-    version (AntfarmCActorTestHooks) if (afterCompletion !is null) afterCompletion();
-    return cast(uint) target.wake();
-}
+{ return finishAndWake!"cancel"(m, sender); }
 
 uint af_actor_wave_create(af_farm* f, af_actor_wave** output)
 {

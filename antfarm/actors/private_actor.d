@@ -22,7 +22,7 @@
  +/
 module antfarm.actors.private_actor;
 
-import antfarm.actors.actor : ActorAllocator;
+import antfarm.actors.actor : ActorAllocator, mpscDrainFifo, mpscPush;
 version (AntfarmActorTestHooks)
     import antfarm.actors.actor : ActorTestPoint, actorTestPoint;
 import antfarm : AntFarm, Token, Callback, PayloadBody,
@@ -902,32 +902,13 @@ private void releaseRoot(Entry* entry) nothrow @nogc @system
     if (old == 0) fatal("private root credit underflow");
     if (old != 1) return; // no entry access after relinquishing a nonfinal credit
     // Only root batches and child waves whose parent is a root call releaseRoot.
-    auto returns = &rootService(entry, null).rootReturns;
-    auto head = atomicLoad!(MemoryOrder.raw)(*returns);
-    while (true)
-    {
-        entry.next = cast(Entry*) head;
-        version (AntfarmActorTestHooks)
-            actorTestPoint(ActorTestPoint.privateRootReadyBeforeCas, null);
-        if (cas!(MemoryOrder.rel, MemoryOrder.raw)(returns, head, cast(shared(Entry)*) entry))
-            return; // final entry AND service access
-        head = atomicLoad!(MemoryOrder.raw)(*returns);
-    }
+    mpscPush!"privateRootReadyBeforeCas"(rootService(entry, null).rootReturns, entry);
 }
 
 private void pushChildReturn(Entry* member) nothrow @nogc @system
 {
-    auto returns = &ChildBase.fromWave(member.enclosing).service.childReturns;
-    auto head = atomicLoad!(MemoryOrder.raw)(*returns);
-    while (true)
-    {
-        member.next = cast(Entry*) head;
-        version (AntfarmActorTestHooks)
-            actorTestPoint(ActorTestPoint.privateChildReturnBeforeCas, null);
-        if (cas!(MemoryOrder.rel, MemoryOrder.raw)(returns, head, cast(shared(Entry)*) member))
-            return; // final Entry AND Service access
-        head = atomicLoad!(MemoryOrder.raw)(*returns);
-    }
+    mpscPush!"privateChildReturnBeforeCas"(
+        ChildBase.fromWave(member.enclosing).service.childReturns, member);
 }
 
 private void releaseMember(Entry* member) nothrow @nogc @system
@@ -985,14 +966,7 @@ private struct Service
 
     void enqueue(Emittable* emittable) nothrow @nogc @system
     {
-        auto head = atomicLoad!(MemoryOrder.raw)(incoming);
-        while (true)
-        {
-            emittable.next = cast(Emittable*) head;
-            if (cas!(MemoryOrder.rel, MemoryOrder.raw)(
-                    &incoming, head, cast(shared(Emittable)*) emittable)) return;
-            head = atomicLoad!(MemoryOrder.raw)(incoming);
-        }
+        mpscPush(incoming, emittable);
     }
 
     // Returns the number of tables written.
@@ -1006,35 +980,22 @@ private struct Service
             waiting = fresh;
             fresh = next;
         }
-        if (atomicLoad!(MemoryOrder.raw)(childReturns) !is null)
+        for (auto fifo = mpscDrainFifo(childReturns); fifo !is null; )
         {
-            auto returned = cast(Entry*) atomicExchange!(MemoryOrder.acq_rel)(
-                &childReturns, cast(shared(Entry)*) null);
-            Entry* fifo;
-            while (returned !is null)
+            auto member = fifo;
+            fifo = member.next;
+            auto base = ChildBase.fromWave(member.enclosing);
+            member.next = null;
+            if (base.resumeHead is null) base.resumeHead = member;
+            else base.resumeTail.next = member;
+            base.resumeTail = member;
+            ++base.resumeCount;
+            if (!base.resumeScheduled)
             {
-                auto next = returned.next;
-                returned.next = fifo;
-                fifo = returned;
-                returned = next;
-            }
-            while (fifo !is null)
-            {
-                auto member = fifo;
-                fifo = member.next;
-                auto base = ChildBase.fromWave(member.enclosing);
-                member.next = null;
-                if (base.resumeHead is null) base.resumeHead = member;
-                else base.resumeTail.next = member;
-                base.resumeTail = member;
-                ++base.resumeCount;
-                if (!base.resumeScheduled)
-                {
-                    base.resumeScheduled = true;
-                    atomicFetchAdd!(MemoryOrder.acq_rel)(base.wave.pending, 1UL);
-                    base.resume.next = waiting;
-                    waiting = &base.resume;
-                }
+                base.resumeScheduled = true;
+                atomicFetchAdd!(MemoryOrder.acq_rel)(base.wave.pending, 1UL);
+                base.resume.next = waiting;
+                waiting = &base.resume;
             }
         }
         // One pass, one table per descriptor: backpressure never blocks a worker.
@@ -1139,38 +1100,65 @@ static assert(Batch.sizeof == 6 * size_t.sizeof,
 private extern(C) void rootsCompleted(void* context) nothrow @nogc @system
 {
     auto batch = cast(Batch*) context;
-    auto returns = batch.returns;
-    auto head = atomicLoad!(MemoryOrder.raw)(*returns);
-    while (true)
+    mpscPush!"privateRootReturnBeforeCas"(*batch.returns, batch);
+}
+
+private void checkSlabSlotZero(const(void)* state, size_t bytes, string msg) nothrow @nogc @system
+{
+    version (assert)
+        foreach (b; (cast(const(ubyte)*) state)[0 .. bytes])
+            if (b != 0) fatal(msg);
+}
+
+private bool computeRootGeometry(size_t capacity, size_t batchLimit, bool tracking,
+    out size_t storageLimit, out size_t batchCount, out size_t batchSlots) pure nothrow @nogc @safe
+{
+    if (!capacity || !batchLimit || capacity > size_t.max / Entry.sizeof
+        || (tracking && (capacity > uint.max || capacity > size_t.max / RootRecord.sizeof)))
+        return false;
+    storageLimit = batchLimit < capacity ? batchLimit : capacity;
+    batchCount = (capacity - 1) / storageLimit + 1;
+    if (batchCount > size_t.max / Batch.sizeof || storageLimit > size_t.max / batchCount)
+        return false;
+    batchSlots = batchCount * storageLimit;
+    return batchSlots <= size_t.max / (Entry*).sizeof;
+}
+
+private bool computeChildGeometry(size_t capacity, bool subsets,
+    size_t resultBytesPerMember, bool hasSlab, size_t slabStride) pure nothrow @nogc @safe
+{
+    if (!capacity || capacity > size_t.max / Entry.sizeof || (subsets && capacity > uint.max))
+        return false;
+    return (!resultBytesPerMember || capacity <= size_t.max / resultBytesPerMember)
+        && (!hasSlab || capacity <= size_t.max / slabStride);
+}
+
+private struct MemSpan { size_t bytes, alignment; }
+
+private struct SlicePtrRange(E, bool byAddr = false)
+{
+    E[] items;
+    ulong[1] scratch;
+    @property bool empty() const nothrow @nogc { return items.length == 0; }
+    @property size_t length() const nothrow @nogc { return items.length; }
+    @property typeof(this) save() nothrow @nogc { return this; }
+    @property PayloadBody front() nothrow @nogc @system
     {
-        batch.next = cast(Batch*) head;
-        version (AntfarmActorTestHooks)
-            actorTestPoint(ActorTestPoint.privateRootReturnBeforeCas, null);
-        if (cas!(MemoryOrder.rel, MemoryOrder.raw)(returns, head, cast(shared(Batch)*) batch))
-            return; // Publication is the last access to batch AND returns.
-        head = atomicLoad!(MemoryOrder.raw)(*returns);
+        static if (byAddr) scratch[0] = cast(ulong) &items[0];
+        else scratch[0] = cast(ulong) items[0];
+        return scratch[];
     }
+    void popFront() nothrow @nogc { items = items[1 .. $]; }
 }
 
 private struct RootBodies
 {
-    Entry*[] entries;
+    SlicePtrRange!(Entry*) inner;
+    alias inner this;
     Batch* batch;
-    ulong[1] scratch;
-    @property bool empty() const nothrow @nogc { return entries.length == 0; }
-    @property size_t length() const nothrow @nogc { return entries.length; }
+    this(Entry*[] entries, Batch* b) nothrow @nogc { inner.items = entries; batch = b; }
     @property RootBodies save() nothrow @nogc { return this; }
-    @property PayloadBody front() nothrow @nogc @system
-    {
-        scratch[0] = cast(ulong) entries[0];
-        return scratch[];
-    }
-    void popFront() nothrow @nogc { entries = entries[1 .. $]; }
-    bool prepareTableFrontN(size_t n) nothrow @nogc
-    {
-        batch.accepted = n;
-        return true;
-    }
+    bool prepareTableFrontN(size_t n) nothrow @nogc { batch.accepted = n; return true; }
 }
 
 // ==== Section: PrivateRootPark ====
@@ -1277,16 +1265,11 @@ public:
         immutable batchLimit = options.batchLimit;
         auto allocator = options.allocator;
         if (batchLimit == 0) fatal("invalid private root batch limit");
-        if (farm is null || !allocator.valid || capacity == 0
-            || capacity > size_t.max / Entry.sizeof) return null;
-        if (options.tracking && (capacity > uint.max || capacity > size_t.max / RootRecord.sizeof))
+        size_t storageLimit, batchCount, batchSlots;
+        if (farm is null || !allocator.valid
+            || !computeRootGeometry(capacity, batchLimit, options.tracking,
+                storageLimit, batchCount, batchSlots))
             return null;
-        immutable storageLimit = batchLimit < capacity ? batchLimit : capacity;
-        immutable batchCount = (capacity - 1) / storageLimit + 1;
-        if (batchCount > size_t.max / Batch.sizeof
-            || storageLimit > size_t.max / batchCount) return null;
-        immutable batchSlots = batchCount * storageLimit;
-        if (batchSlots > size_t.max / (Entry*).sizeof) return null;
         auto park = cast(PrivateRootPark*) allocator.allocate(allocator.context,
             PrivateRootPark.sizeof, PrivateRootPark.alignof);
         if (park is null) return null;
@@ -1296,7 +1279,7 @@ public:
         park.batchCount_ = batchCount;
         park.storageLimit_ = storageLimit;
         park.entries_ = cast(Entry*) allocateZero(&park.service_, capacity * Entry.sizeof, Entry.alignof);
-        park.batches_ = cast(Batch*) allocateZero(&park.service_, park.batchCount_ * Batch.sizeof, Batch.alignof);
+        park.batches_ = cast(Batch*) allocateZero(&park.service_, batchCount * Batch.sizeof, Batch.alignof);
         park.batchEntries_ = cast(Entry**) allocateZero(&park.service_, batchSlots * (Entry*).sizeof, (Entry*).alignof);
         if (options.tracking)
             park.service_.records = cast(RootRecord*) allocateZero(&park.service_,
@@ -1312,12 +1295,7 @@ public:
             || (options.tracking && park.service_.records is null)
             || (slabBytes != 0 && park.slab_ is null))
         {
-            freeMemory(&park.service_, park.slab_, slabBytes, slabAlignment);
-            freeMemory(&park.service_, park.entries_, capacity * Entry.sizeof, Entry.alignof);
-            freeMemory(&park.service_, park.batches_, park.batchCount_ * Batch.sizeof, Batch.alignof);
-            freeMemory(&park.service_, park.batchEntries_, batchSlots * (Entry*).sizeof, (Entry*).alignof);
-            freeMemory(&park.service_, park.service_.records, capacity * RootRecord.sizeof, RootRecord.alignof);
-            allocator.deallocate(allocator.context, park, PrivateRootPark.sizeof, PrivateRootPark.alignof);
+            park.freeBuffers(slabBytes, slabAlignment);
             return null;
         }
         if (options.tracking)
@@ -1332,7 +1310,7 @@ public:
             park.entries_[i].next = park.free_;
             park.free_ = &park.entries_[i];
         }
-        foreach (i; 0 .. park.batchCount_)
+        foreach (i; 0 .. batchCount)
         {
             auto batch = &park.batches_[i];
             batch.entries = park.batchEntries_ + i * storageLimit;
@@ -1342,6 +1320,17 @@ public:
             park.spare_ = batch;
         }
         return park;
+    }
+
+    private void freeBuffers(size_t slabBytes, size_t slabAlignment) nothrow @nogc @system
+    {
+        auto allocator = service_.allocator;
+        freeMemory(&service_, slab_, slabBytes, slabAlignment);
+        freeMemory(&service_, service_.records, capacity_ * RootRecord.sizeof, RootRecord.alignof);
+        freeMemory(&service_, entries_, capacity_ * Entry.sizeof, Entry.alignof);
+        freeMemory(&service_, batches_, batchCount_ * Batch.sizeof, Batch.alignof);
+        freeMemory(&service_, batchEntries_, batchCount_ * storageLimit_ * (Entry*).sizeof, (Entry*).alignof);
+        allocator.deallocate(allocator.context, &this, PrivateRootPark.sizeof, PrivateRootPark.alignof);
     }
 
     static if (!is(T == PrivateErasedState))
@@ -1387,9 +1376,7 @@ public:
                 // Slot of the entry admitRoot pops; zero, because its last
                 // occupant's terminal release cleared it.
                 void* state = cast(ubyte*) slab_ + (free_ - entries_) * T.sizeof;
-                version (assert)
-                    foreach (b; (cast(const(ubyte)*) state)[0 .. T.sizeof])
-                        if (b != 0) fatal("private root slab: spawn into an uncleared slot");
+                checkSlabSlotZero(state, T.sizeof, "private root slab: spawn into an uncleared slot");
             }
             else
             {
@@ -1496,21 +1483,7 @@ private:
         }
         // Acquire and reverse the MPSC handoff into FIFO. No producer uses
         // an Entry/service after its successful publication CAS.
-        // Empty hint avoids an extra atomic RMW in parks not using joins.
-        // A concurrent push after the hint stays queued for the next collect.
-        Entry* fresh;
-        if (atomicLoad!(MemoryOrder.raw)(service_.rootReturns) !is null)
-            fresh = cast(Entry*) atomicExchange!(MemoryOrder.acq_rel)(
-                &service_.rootReturns, cast(shared(Entry)*) null);
-        Entry* fifo;
-        while (fresh !is null)
-        {
-            auto next = fresh.next;
-            fresh.next = fifo;
-            fifo = fresh;
-            fresh = next;
-        }
-        while (fifo !is null)
+        for (auto fifo = mpscDrainFifo(service_.rootReturns); fifo !is null; )
         {
             auto entry = fifo;
             fifo = entry.next;
@@ -1763,18 +1736,14 @@ public:
         if (live_ != 0 || service_.waiting !is null
             || atomicLoad!(MemoryOrder.acq)(service_.incoming) !is null)
             fatal("destroy nonempty private root park");
-        auto allocator = service_.allocator;
         // No live root: every slab slot was released already, so the slab
         // goes back whole, once.
         static if (slab)
-            freeMemory(&service_, slab_, capacity_ * T.sizeof, T.alignof);
+            freeBuffers(capacity_ * T.sizeof, T.alignof);
         else static if (is(T == PrivateErasedState))
-            freeMemory(&service_, slab_, capacity_ * layout_.stride, layout_.alignment);
-        freeMemory(&service_, service_.records, capacity_ * RootRecord.sizeof, RootRecord.alignof);
-        freeMemory(&service_, entries_, capacity_ * Entry.sizeof, Entry.alignof);
-        freeMemory(&service_, batches_, batchCount_ * Batch.sizeof, Batch.alignof);
-        freeMemory(&service_, batchEntries_, batchCount_ * storageLimit_ * (Entry*).sizeof, (Entry*).alignof);
-        allocator.deallocate(allocator.context, &this, PrivateRootPark.sizeof, PrivateRootPark.alignof);
+            freeBuffers(capacity_ * layout_.stride, layout_.alignment);
+        else
+            freeBuffers(0, 1);
     }
 private:
     void enter() nothrow @nogc @system
@@ -1836,20 +1805,7 @@ private:
     }
 }
 
-private struct ChildBodies
-{
-    Entry[] entries;
-    ulong[1] scratch;
-    @property bool empty() const nothrow @nogc { return entries.length == 0; }
-    @property size_t length() const nothrow @nogc { return entries.length; }
-    @property ChildBodies save() nothrow @nogc { return this; }
-    @property PayloadBody front() nothrow @nogc @system
-    {
-        scratch[0] = cast(ulong) &entries[0];
-        return scratch[];
-    }
-    void popFront() nothrow @nogc { entries = entries[1 .. $]; }
-}
+private alias ChildBodies = SlicePtrRange!(Entry, true);
 
 private struct SubsetBodies
 {
@@ -2006,6 +1962,43 @@ private:
     }
     @disable this(this);
 
+    private MemSpan slabSpan(size_t cap) const pure nothrow @nogc @safe
+    {
+        static if (erased)
+            return layout_.slab ? MemSpan(cap * layout_.state.stride, layout_.state.alignment) : MemSpan.init;
+        else static if (slab)
+            return MemSpan(cap * T.sizeof, T.alignof);
+        else
+            return MemSpan.init;
+    }
+
+    private MemSpan resultSpan(size_t cap) const pure nothrow @nogc @safe
+    {
+        static if (erased)
+            return layout_.resultBytes ? MemSpan(cap * resultBytesPerMember, layout_.resultAlignment) : MemSpan.init;
+        else static if (hasResults)
+            return MemSpan(cap * resultBytesPerMember, R.alignof);
+        else
+            return MemSpan.init;
+    }
+
+    private void freeBuffers(Service* service, size_t cap) nothrow @nogc @system
+    {
+        static if (slab || erased)
+        {
+            immutable ss = slabSpan(cap);
+            freeMemory(service, slab_, ss.bytes, ss.alignment);
+        }
+        freeMemory(service, sel_, cap * 2 * uint.sizeof, uint.alignof);
+        static if (hasResults)
+        {
+            immutable rs = resultSpan(cap);
+            freeMemory(service, results_, rs.bytes, rs.alignment);
+        }
+        freeMemory(service, entries_, cap * Entry.sizeof, Entry.alignof);
+        freeMemory(service, &this, PrivateChildPark.sizeof, PrivateChildPark.alignof);
+    }
+
     // A cohortSlab caller (createChildren) has already checked capacity *
     // T.sizeof against overflow and the cap. Only the erased instantiation
     // receives a runtime layout argument.
@@ -2019,10 +2012,12 @@ private:
         }
         else static assert(Args.length == 0);
         static assert(stateAllowed!T, "private actor state: struct/scalar with nothrow @nogc destructor");
-        if (capacity == 0 || capacity > size_t.max / Entry.sizeof) return null;
-        if (subsets && capacity > uint.max) return null;
         static if (hasResults && !erased)
-            if (capacity > size_t.max / resultBytesPerMember) return null;
+            enum size_t checkedResultBytes = resultBytesPerMember;
+        else
+            enum size_t checkedResultBytes = 0;
+        if (!computeChildGeometry(capacity, subsets, checkedResultBytes, false, 0))
+            return null;
         auto park = cast(PrivateChildPark*) allocateZero(service, PrivateChildPark.sizeof, PrivateChildPark.alignof);
         if (park is null) return null;
         static if (erased) park.layout_ = erasedLayout;
@@ -2030,42 +2025,28 @@ private:
         // first failure, then unwind that prefix once, in reverse order.
         bool acquired = (park.entries_ = cast(Entry*) allocateZero(service,
             capacity * Entry.sizeof, Entry.alignof)) !is null;
-        static if (erased)
+        static if (hasResults)
         {
-            if (erasedLayout.resultBytes)
-                acquired = acquired && (park.results_ = cast(R*) allocateZero(service,
-                    capacity * park.resultBytesPerMember, erasedLayout.resultAlignment)) !is null;
+            immutable rs = park.resultSpan(capacity);
+            if (rs.bytes)
+                acquired = acquired && (park.results_ = cast(R*) allocateZero(
+                    service, rs.bytes, rs.alignment)) !is null;
         }
-        else static if (hasResults)
-            acquired = acquired && (park.results_ = cast(R*) allocateZero(service,
-                capacity * resultBytesPerMember, R.alignof)) !is null;
         if (subsets)
             acquired = acquired && (park.sel_ = cast(uint*) allocateZero(service,
                 capacity * 2 * uint.sizeof, uint.alignof)) !is null;
         // Zeroed before publication: a rooted slab is scanned whole,
         // including slots that have not been spawned.
-        static if (erased)
+        static if (slab || erased)
         {
-            if (erasedLayout.slab)
-                acquired = acquired && (park.slab_ = allocateZero(service,
-                    capacity * erasedLayout.state.stride, erasedLayout.state.alignment)) !is null;
+            immutable ss = park.slabSpan(capacity);
+            if (ss.bytes)
+                acquired = acquired && (park.slab_ = allocateZero(
+                    service, ss.bytes, ss.alignment)) !is null;
         }
-        else static if (slab)
-            acquired = acquired && (park.slab_ = allocateZero(service,
-                capacity * T.sizeof, T.alignof)) !is null;
         if (!acquired)
         {
-            static if (erased)
-                freeMemory(service, park.slab_, capacity * erasedLayout.state.stride, erasedLayout.state.alignment);
-            else static if (slab)
-                freeMemory(service, park.slab_, capacity * T.sizeof, T.alignof);
-            freeMemory(service, park.sel_, capacity * 2 * uint.sizeof, uint.alignof);
-            static if (erased)
-                freeMemory(service, park.results_, capacity * park.resultBytesPerMember, erasedLayout.resultAlignment);
-            else static if (hasResults)
-                freeMemory(service, park.results_, capacity * resultBytesPerMember, R.alignof);
-            freeMemory(service, park.entries_, capacity * Entry.sizeof, Entry.alignof);
-            freeMemory(service, park, PrivateChildPark.sizeof, PrivateChildPark.alignof);
+            park.freeBuffers(service, capacity);
             return null;
         }
         park.capacity_ = capacity;
@@ -2078,7 +2059,7 @@ private:
         park.parentIsRoot_ = parentIsRoot;
         park.base_.dispose = &dispose;
         park.base_.wave.hook = TableCompletionHook(&park.base_.wave, &waveCompleted);
-        park.base_.wave.emittable.emit = &emit;
+        park.base_.wave.emittable.emit = &emitImpl!false;
         park.base_.wave.finish = &finish;
         park.base_.resume.emit = &emitResume;
         park.base_.next = parent.children;
@@ -2179,9 +2160,7 @@ public:
         {
             // Reserved at create; zero, because a retiring join cleared it.
             void* state = cast(ubyte*) slab_ + count_ * T.sizeof;
-            version (assert)
-                foreach (b; (cast(const(ubyte)*) state)[0 .. T.sizeof])
-                    if (b != 0) fatal("private child slab: spawn into an uncleared slot");
+            checkSlabSlotZero(state, T.sizeof, "private child slab: spawn into an uncleared slot");
         }
         else
         {
@@ -2217,23 +2196,9 @@ public:
         if (context.retiring_) return PrivateStartResult.retiring;
         if (atomicLoad!(MemoryOrder.acq)(base_.wave.active) != 0) return PrivateStartResult.waveActive;
         if (count_ == 0) return PrivateStartResult.empty;
-        retire_ = retire;
-        isSubset_ = false;
-        base_.wave.emittable.emit = &emit;
-        cursor_ = 0;
-        resetOutcome(count_);
-        static if (hasResults)
-        {
-            static if (erased) resultCount_ = layout_.resultBytes ? count_ : 0;
-            else resultCount_ = producesResults ? count_ : 0;
-            version (assert) if (resultCount_) memset(resultWritten, 0, resultCount_);
-        }
-        header_ = Callback.init;
-
-        header_ = retire ? &runChild!(operation, false, true)
-            : &runChild!(operation, false, false);
-        avgCost_ = avgCost;
-        publishWave(context);
+        launchWave!(false, producesResults)(context, count_, retire,
+            retire ? &runChild!(operation, false, true) : &runChild!(operation, false, false),
+            avgCost);
         return PrivateStartResult.started;
     }
     /// Starts only the listed spawn-order indices. No subset retirement.
@@ -2258,22 +2223,7 @@ public:
             sel_[capacity_ + i] = cast(uint) j;
         }
         k_ = members.length;
-        cursor_ = 0;
-        retire_ = false;
-        isSubset_ = true;
-        resetOutcome(k_);
-        static if (hasResults)
-        {
-            static if (erased) resultCount_ = layout_.resultBytes ? k_ : 0;
-            else resultCount_ = producesResults ? k_ : 0;
-            version (assert) if (resultCount_) memset(resultWritten, 0, resultCount_);
-        }
-        header_ = Callback.init;
-
-        header_ = &runChild!(operation, true);
-        base_.wave.emittable.emit = &emitSubset;
-        avgCost_ = avgCost;
-        publishWave(context);
+        launchWave!(true, producesResults)(context, k_, false, &runChild!(operation, true), avgCost);
         return PrivateStartResult.started;
     }
     /// ditto: start with retire=true: members are freed after their final
@@ -2286,6 +2236,24 @@ public:
         return start!operation(context, true, avgCost);
     }
 private:
+    void launchWave(bool subset, bool producesResults)(scope ref PrivateContext context,
+        size_t participants, bool retire, Callback header, uint avgCost) nothrow @nogc @system
+    {
+        cursor_ = 0;
+        retire_ = retire;
+        isSubset_ = subset;
+        resetOutcome(participants);
+        static if (hasResults)
+        {
+            static if (erased) resultCount_ = layout_.resultBytes ? participants : 0;
+            else resultCount_ = producesResults ? participants : 0;
+            version (assert) if (resultCount_) memset(resultWritten, 0, resultCount_);
+        }
+        header_ = header;
+        base_.wave.emittable.emit = &emitImpl!subset;
+        avgCost_ = avgCost;
+        publishWave(context);
+    }
     // After active/retiring/empty rejection, before the enqueue release.
     // A rejected start must preserve the last nonempty wave's outcome.
     void resetOutcome(size_t participants) nothrow @nogc @system
@@ -2321,45 +2289,40 @@ private:
     {
         return cast(PrivateChildPark*) ChildBase.fromWave(wave);
     }
-    static bool emit(Emittable* emittable, ref Token token, ref size_t tables) nothrow @nogc @system
+    static bool emitImpl(bool subset)(Emittable* emittable, ref Token token, ref size_t tables)
+        nothrow @nogc @system
     {
         auto wave = cast(Wave*) emittable;
         auto park = fromWave(wave);
         if (park.truncated(wave)) return true;
-        // A truncated retiring wave covers its remaining members with cleanup
-        // tables. The header is local: emitResume still publishes header_.
-        auto callback = park.cursor_ >= park.dispatched_ ? &runSkippedRetire : park.header_;
-        auto remaining = park.count_ - park.cursor_;
-        auto n = remaining > park.batchLimit_ ? park.batchLimit_ : remaining;
-        auto bodies = ChildBodies(park.entries_[park.cursor_ .. park.cursor_ + n]);
+        static if (subset)
+        {
+            immutable total = park.k_;
+            auto callback = park.header_;
+        }
+        else
+        {
+            immutable total = park.count_;
+            // A truncated retiring wave covers its remaining members with cleanup
+            // tables. The header is local: emitResume still publishes header_.
+            auto callback = park.cursor_ >= park.dispatched_ ? &runSkippedRetire : park.header_;
+        }
+        immutable remaining = total - park.cursor_;
+        immutable n = remaining > park.batchLimit_ ? park.batchLimit_ : remaining;
+        static if (subset)
+            auto bodies = SubsetBodies(park.entries_, park.sel_[park.cursor_ .. park.cursor_ + n]);
+        else
+            auto bodies = ChildBodies(park.entries_[park.cursor_ .. park.cursor_ + n]);
         atomicFetchAdd!(MemoryOrder.acq_rel)(wave.pending, 1UL);
-        immutable written = cast(size_t) park.base_.service.farm.write(callback, bodies, 1, token, park.avgCost_, &wave.hook);
+        immutable written = cast(size_t) park.base_.service.farm.write(
+            callback, bodies, 1, token, park.avgCost_, &wave.hook);
         if (written == 0) releaseWave(wave); // producer hold still protects it
         else ++tables;
         park.cursor_ += written;
-        if (park.cursor_ < park.count_) return false;
+        if (park.cursor_ < total) return false;
         version (AntfarmActorTestHooks)
             actorTestPoint(ActorTestPoint.privateEmitBeforeSeal, null);
         releaseWave(wave); // seal: last access, including park and its owner
-        return true;
-    }
-    static bool emitSubset(Emittable* emittable, ref Token token, ref size_t tables) nothrow @nogc @system
-    {
-        auto wave = cast(Wave*) emittable;
-        auto park = fromWave(wave);
-        if (park.truncated(wave)) return true; // subsets never retire
-        auto remaining = park.k_ - park.cursor_;
-        auto n = remaining > park.batchLimit_ ? park.batchLimit_ : remaining;
-        auto bodies = SubsetBodies(park.entries_, park.sel_[park.cursor_ .. park.cursor_ + n]);
-        atomicFetchAdd!(MemoryOrder.acq_rel)(wave.pending, 1UL);
-        immutable written = cast(size_t) park.base_.service.farm.write(park.header_, bodies, 1, token, park.avgCost_, &wave.hook);
-        if (written == 0) releaseWave(wave);
-        else ++tables;
-        park.cursor_ += written;
-        if (park.cursor_ < park.k_) return false;
-        version (AntfarmActorTestHooks)
-            actorTestPoint(ActorTestPoint.privateEmitBeforeSeal, null);
-        releaseWave(wave); // seal: last park access
         return true;
     }
     // Before each initial table: once the wave's scope is cancelled, the
@@ -2563,18 +2526,7 @@ private:
                 retireMember!(T, storage)(service, &entry);
         }
         // Once, after every retained destructor and descendant disposal.
-        static if (erased)
-            freeMemory(service, park.slab_, park.capacity_ * park.layout_.state.stride, park.layout_.state.alignment);
-        else static if (slab)
-            freeMemory(service, park.slab_, park.capacity_ * T.sizeof, T.alignof);
-        freeMemory(service, park.entries_, park.capacity_ * Entry.sizeof, Entry.alignof);
-        static if (erased)
-            freeMemory(service, park.results_, park.capacity_ * park.resultBytesPerMember, park.layout_.resultAlignment);
-        else static if (hasResults)
-            freeMemory(service, park.results_, park.capacity_ * resultBytesPerMember, R.alignof);
-        if (park.sel_ !is null)
-            freeMemory(service, park.sel_, park.capacity_ * 2 * uint.sizeof, uint.alignof);
-        freeMemory(service, park, PrivateChildPark.sizeof, PrivateChildPark.alignof);
+        park.freeBuffers(service, park.capacity_);
     }
 }
 
@@ -2630,20 +2582,14 @@ long erasedPrivateClockFrequency() nothrow @nogc @system
 }
 bool erasedRootGeometry(size_t capacity, size_t limit, bool tracking) nothrow @nogc
 {
-    if (!capacity || !limit || capacity > size_t.max / Entry.sizeof
-        || (tracking && (capacity > uint.max || capacity > size_t.max / RootRecord.sizeof))) return false;
-    auto effective = limit < capacity ? limit : capacity;
-    auto batches = (capacity - 1) / effective + 1;
-    return batches <= size_t.max / Batch.sizeof && effective <= size_t.max / batches
-        && batches * effective <= size_t.max / (Entry*).sizeof;
+    size_t storageLimit, batchCount, batchSlots;
+    return computeRootGeometry(capacity, limit, tracking, storageLimit, batchCount, batchSlots);
 }
 bool erasedChildGeometry(size_t capacity, bool subsets, ErasedCohortLayout layout) nothrow @nogc
 {
-    if (!capacity || capacity > size_t.max / Entry.sizeof || (subsets && capacity > uint.max)) return false;
     version (assert) { if (layout.resultStride == size_t.max) return false; auto resultStride = layout.resultStride + 1; }
     else auto resultStride = layout.resultStride;
-    return (!resultStride || capacity <= size_t.max / resultStride)
-        && (!layout.slab || capacity <= size_t.max / layout.state.stride);
+    return computeChildGeometry(capacity, subsets, resultStride, layout.slab, layout.state.stride);
 }
 // slab reserves capacity * layout.stride bytes at create (the caller has
 // checked that product against its byte cap); spawn then never allocates.
@@ -2663,6 +2609,37 @@ ErasedRootPark* erasedRootCreate(AntFarm* farm, size_t capacity, PrivateRootOpti
     }
     return park;
 }
+private PrivateSpawnResult initErasedState(Service* service, void* slabBase, size_t slotIndex,
+    const(ErasedStateLayout)* layout, const(void)* initial, ErasedPrivateInitializer initialize,
+    void* user, size_t index, bool clearActiveContext, string slabMsg, out void* state)
+    nothrow @nogc @system
+{
+    immutable useSlab = slabBase !is null;
+    if (useSlab)
+    {
+        state = cast(ubyte*) slabBase + slotIndex * layout.stride;
+        checkSlabSlotZero(state, layout.stride, slabMsg);
+    }
+    else
+    {
+        state = service.allocator.allocate(service.allocator.context, layout.bytes, layout.alignment);
+        if (state is null) return PrivateSpawnResult.allocationFailed;
+    }
+    if (initialize !is null)
+    {
+        auto savedContext = activeErasedContext;
+        if (clearActiveContext) activeErasedContext = null;
+        scope(exit) if (clearActiveContext) activeErasedContext = savedContext;
+        if (initialize(user, state, layout.bytes, index) != 0)
+        {
+            if (useSlab) memset(state, 0, layout.stride);
+            else freeMemory(service, state, layout.bytes, layout.alignment);
+            return PrivateSpawnResult.initializerFailed;
+        }
+    }
+    else memcpy(state, initial, layout.bytes);
+    return PrivateSpawnResult.spawned;
+}
 PrivateSpawnResult erasedRootSpawn(ErasedRootPark* park, const(void)* initial,
     ErasedPrivateInitializer initialize, void* user, size_t index,
     PrivateRootHandle* handle, long deadline) nothrow @nogc @system
@@ -2670,22 +2647,11 @@ PrivateSpawnResult erasedRootSpawn(ErasedRootPark* park, const(void)* initial,
     park.enter();
     scope(exit) { version (assert) park.entered_ = false; }
     if (park.free_ is null) return PrivateSpawnResult.capacityFull;
-    immutable slab = park.slab_ !is null;
     void* state;
-    if (slab) state = cast(ubyte*) park.slab_ + (park.free_ - park.entries_) * park.layout_.stride;
-    else state = park.service_.allocator.allocate(park.service_.allocator.context,
-        park.layout_.bytes, park.layout_.alignment);
-    if (state is null) return PrivateSpawnResult.allocationFailed;
-    if (initialize !is null)
-    {
-        if (initialize(user, state, park.layout_.bytes, index) != 0)
-        {
-            if (slab) memset(state, 0, park.layout_.stride);
-            else freeMemory(&park.service_, state, park.layout_.bytes, park.layout_.alignment);
-            return PrivateSpawnResult.initializerFailed;
-        }
-    }
-    else memcpy(state, initial, park.layout_.bytes);
+    immutable status = initErasedState(&park.service_, park.slab_, park.free_ - park.entries_,
+        &park.layout_, initial, initialize, user, index, false,
+        "private root slab: spawn into an uncleared slot", state);
+    if (status != PrivateSpawnResult.spawned) return status;
     return park.admitRoot(state, handle, deadline);
 }
 PrivatePumpCount erasedRootPump(ErasedRootPark* park, ref Token token, size_t limit, uint cost)
@@ -2709,25 +2675,11 @@ PrivateSpawnResult erasedChildSpawn(ErasedChildPark* park, ref PrivateContext co
     if (context.retiring_) return PrivateSpawnResult.retiring;
     if (atomicLoad!(MemoryOrder.acq)(park.base_.wave.active) != 0) return PrivateSpawnResult.waveActive;
     if (park.count_ == park.capacity_) return PrivateSpawnResult.capacityFull;
-    auto service = park.base_.service;
-    auto layout = &park.layout_.state;
     void* state;
-    if (park.layout_.slab) state = cast(ubyte*) park.slab_ + park.count_ * layout.stride;
-    else state = service.allocator.allocate(service.allocator.context, layout.bytes, layout.alignment);
-    if (state is null) return PrivateSpawnResult.allocationFailed;
-    if (initialize !is null)
-    {
-        auto savedContext = activeErasedContext;
-        activeErasedContext = null;
-        scope(exit) activeErasedContext = savedContext;
-        if (initialize(user, state, layout.bytes, index) != 0)
-        {
-            if (park.layout_.slab) memset(state, 0, layout.stride);
-            else freeMemory(service, state, layout.bytes, layout.alignment);
-            return PrivateSpawnResult.initializerFailed;
-        }
-    }
-    else memcpy(state, initial, layout.bytes);
+    immutable status = initErasedState(park.base_.service, park.layout_.slab ? park.slab_ : null,
+        park.count_, &park.layout_.state, initial, initialize, user, index, true,
+        "private child slab: spawn into an uncleared slot", state);
+    if (status != PrivateSpawnResult.spawned) return status;
     auto entry = &park.entries_[park.count_++];
     entry.state = state;
     entry.enclosing = &park.base_.wave;

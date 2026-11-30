@@ -204,6 +204,10 @@ struct CacheInfo
 /// A discovered processor has no cache-domain membership.
 enum noLlcIndex = ushort.max;
 
+/// No firmware or OS core preference rank was reported for this processor or
+/// domain. Real rankings may be 0-based (e.g. Windows `SchedulingClass`).
+enum noPerfRank = uint.max;
+
 struct LogicalProcessor
 {
     ushort group;
@@ -219,6 +223,12 @@ struct LogicalProcessor
     ushort packageIndex;
     ushort moduleIndex;
     ubyte  efficiencyClass;
+    /// Opaque machine-local firmware/OS core preference rank (higher =
+    /// preferred within one host and OS; not comparable across platforms), or
+    /// `noPerfRank` when unavailable.
+    /// Linux: `cpufreq/amd_pstate_prefcore_ranking`, falling back to
+    /// `acpi_cppc/highest_perf`. Windows: `CpuSet.SchedulingClass`.
+    uint   perfRank = noPerfRank;
     bool   smtSibling;
     /// Windows CPU-set parking at discovery. Informational only; Linux never
     /// sets it (offline CPUs use `offlineAtDiscovery`).
@@ -259,6 +269,10 @@ struct LlcDomain
     ushort[] pCoreIndices;
     ushort[] eCoreIndices;
     GroupingSource source;
+    /// Minimum and maximum `LogicalProcessor.perfRank` among processors in
+    /// this domain that report one, or `noPerfRank` when none do.
+    uint   minPerfRank = noPerfRank;
+    uint   maxPerfRank = noPerfRank;
 }
 
 struct NumaNode
@@ -637,6 +651,13 @@ TopologySnapshot assembleSnapshot(
         d.processors ~= ProcessorId.of(p);
         if (p.l3.sizeBytes) d.l3SizeBytes = p.l3.sizeBytes;
         if (p.l3.lineSize) d.lineSize = p.l3.lineSize;
+        if (p.perfRank != noPerfRank)
+        {
+            if (d.minPerfRank == noPerfRank || p.perfRank < d.minPerfRank)
+                d.minPerfRank = p.perfRank;
+            if (d.maxPerfRank == noPerfRank || p.perfRank > d.maxPerfRank)
+                d.maxPerfRank = p.perfRank;
+        }
         auto ck = (cast(ulong) p.group << 32)
             | (cast(ulong) p.packageIndex << 16)
             | p.coreIndex;
@@ -768,78 +789,5 @@ void intersectAffinity(ref LogicalProcessor[] procs, const(ulong)[] allowedKeys)
             }
         if (!allowed)
             p.affinityExcluded = true;
-    }
-}
-
-unittest
-{
-    // C1: syntax, order, duplicates and errors.
-    alias P = ProcessorId;
-    assert(parseCpuList("0-3,8") == [P(0, 0), P(0, 1), P(0, 2), P(0, 3), P(0, 8)]);
-    assert(parseCpuList("1:0-1, 0:5") == [P(1, 0), P(1, 1), P(0, 5)]);
-    assert(parseCpuList("3,1,3") == [P(0, 3), P(0, 1), P(0, 3)]);
-    assert(parseCpuList("").length == 0);
-    assert(parseCpuList(" ").length == 0);
-    assert(parseCpuList("65535") == [P(0, 65535)]);
-
-    size_t offsetOf(string spec)
-    {
-        try
-            cast(void) parseCpuList(spec);
-        catch (CpuListException e)
-            return e.offset;
-        assert(0, "expected CpuListException for '" ~ spec ~ "'");
-    }
-
-    assert(offsetOf("3-1") == 0);
-    assert(offsetOf("a") == 0);
-    assert(offsetOf("1:") == 0);
-    assert(offsetOf("0-") == 0);
-    assert(offsetOf("65536") == 0);
-    assert(offsetOf("1:2:3") == 0);
-    assert(offsetOf("0, 3-1") == 3);
-    assert(offsetOf("0,1,,2") == 4);
-    assert(offsetOf("0-7,16-23, 1:x") == 11);
-}
-
-unittest
-{
-    // C2: format/parse round trip for sorted, duplicate-free sets.
-    alias P = ProcessorId;
-    auto g0 = parseCpuList("0-7,16-23");
-    assert(formatCpuList(g0) == "0-7,16-23");
-    assert(parseCpuList(formatCpuList(g0)) == g0);
-
-    auto mixed = [P(0, 0), P(0, 2), P(0, 3), P(1, 0), P(1, 1), P(1, 5), P(2, 7)];
-    assert(formatCpuList(mixed) == "0,2-3,1:0-1,1:5,2:7");
-    assert(parseCpuList(formatCpuList(mixed)) == mixed);
-    assert(formatCpuList(null) == "");
-
-    import std.format : format;
-    assert(format("%s", P(1, 12)) == "1:12");
-    assert(P(0, 9) < P(1, 0) && P(1, 0) < P(1, 1));
-}
-
-unittest
-{
-    // C3: cores are sorted by their first processor, whatever the input order.
-    alias P = ProcessorId;
-    LogicalProcessor[] procs;
-    foreach_reverse (i; 0 .. 32)
-    {
-        LogicalProcessor p;
-        p.lpIndex = cast(ushort) i;
-        p.coreIndex = cast(ushort)(i % 16);
-        p.llcIndex = cast(ushort)(i % 16 / 8);
-        p.smtSibling = i >= 16;
-        procs ~= p;
-    }
-    auto snap = assembleSnapshot("synthetic", procs, null, null, 2, 64,
-        [GroupingSource.l3, GroupingSource.l3]);
-    assert(snap.cores.length == 16);
-    foreach (i, ref c; snap.cores)
-    {
-        assert(c.coreIndex == i);
-        assert(c.processors == [P(0, cast(ushort) i), P(0, cast(ushort)(i + 16))]);
     }
 }

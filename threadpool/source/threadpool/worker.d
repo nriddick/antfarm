@@ -18,11 +18,11 @@ version (ThreadpoolOs)
 
 version (Windows)
 {
-    import threadpool.sys.win_wait : wakeAllForStop, prepareWorkerWait, cancelWorkerWait;
+    import threadpool.sys.win_wait : wakeAllForStop;
 }
 else version (linux)
 {
-    import threadpool.sys.linux_wait : wakeAllForStop, prepareWorkerWait, cancelWorkerWait;
+    import threadpool.sys.linux_wait : wakeAllForStop;
 }
 
 shared int gRunFlag;
@@ -31,6 +31,8 @@ shared int gPinOk;
 shared int gPinDone;
 /// One slot per worker, written before that worker's `gPinDone` increment.
 __gshared PinOutcome[] gPinOutcome;
+/// One slot per worker, written before that worker's `gPinDone` increment.
+__gshared ulong[] gOsThreadId;
 
 struct SpawnSpec
 {
@@ -80,6 +82,24 @@ Thread spawnWorker(SpawnSpec spec)
     return t;
 }
 
+private ulong currentWorkerOsThreadId() @nogc nothrow
+{
+    version (Windows)
+    {
+        import core.sys.windows.winbase : GetCurrentThreadId;
+        return cast(ulong) GetCurrentThreadId();
+    }
+    else version (linux)
+    {
+        import threadpool.sys.linux_bindings : currentOsThreadId;
+        return currentOsThreadId();
+    }
+    else
+    {
+        return 0;
+    }
+}
+
 private void workerMain(SpawnSpec spec)
 {
     version (ThreadpoolOs)
@@ -88,6 +108,9 @@ private void workerMain(SpawnSpec spec)
         bool pinned = outcome == PinOutcome.pinned;
         if (pinned && spec.qos != WorkerQos.unchanged)
             applyPowerThrottling(spec.qos == WorkerQos.eco);
+        immutable tid = pinned ? currentWorkerOsThreadId() : 0;
+        gWorkers[spec.self.workerIndex].osThreadId = tid;
+        gOsThreadId[spec.self.workerIndex] = tid;
         gPinOutcome[spec.self.workerIndex] = outcome;
         if (pinned)
             atomicFetchAdd(gPinOk, 1);
@@ -152,40 +175,7 @@ private void managedWorkerLoop(ref WorkerSelf self)
         if (hooks.start !is null)
             hooks.start(&self);
         started = true;
-        bool worked, watch;
-        while (atomicLoad!(MemoryOrder.acq)(gRunFlag))
-        {
-            auto result = hooks.pump(&self);
-            if (result.retry)
-            {
-                worked = true;
-                if (watch) { watch = false; noteBurst(self); }
-                continue;
-            }
-            // Polling, under `spin` or in a readiness window: no wake slot.
-            immutable poll = pollRound(self, worked);
-            worked = false;
-            watch = (poll & Poll.watch) != 0;
-            if (poll & Poll.again) continue;
-            version (ThreadpoolOs)
-            {
-                if (!prepareWorkerWait(self.workerIndex)) break;
-                armWorkerBit(self.workerIndex);
-                scope (exit) { disarmWorkerBit(self.workerIndex); cancelWorkerWait(self.workerIndex); }
-                if (!atomicLoad!(MemoryOrder.acq)(gRunFlag)) break;
-                result = hooks.pump(&self);
-                if (result.retry)
-                {
-                    worked = true;
-                    continue;
-                }
-                applyIdlePolicy(self, gRunFlag, result.hasDeadline,
-                                result.deadlineTicks);
-            }
-            else
-                applyIdlePolicy(self, gRunFlag, result.hasDeadline,
-                                result.deadlineTicks);
-        }
+        runWorkerLoop(hooks.pump, self, gRunFlag);
     }
     catch (Throwable t)
     {

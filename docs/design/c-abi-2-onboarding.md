@@ -1,13 +1,14 @@
 # Onboarding to C ABI 2
 
-Status: in progress on `2.2.1-progress`. This page is written as the
-onboarding guide ABI 2 ships with, so that the surface in
-[c-abi-2.md](c-abi-2.md) can be judged from the side of the C programmer
-who meets it first. Sections 2 to 5 and 7 to 11 describe calls that exist
-and are tested (2026-11-04); the Fibers of section 6, and the Fiber
-section of the table in section 7, remain proposals, and the text says so
-where a call is ABI 1 today. The examples under `examples/` it refers to
-are the ABI 1 ones.
+Status: in progress on `2.2.x`. This page is the C programmer's onboarding
+guide for the shipped ABI 2 surface ([c-abi-2.md](c-abi-2.md)): `antfarm.h`,
+`antfarm_actors.h`, `antfarm_private.h`, `antfarm_runtime.h`,
+`antfarm_forkjoin.h`, `antfarm_groups.h`, and `antfarm_api.h` are built,
+tested, and locked against `cabi/abi2.lock`. C exports for Fibers
+(`antfarm_fibers.h`) and the event loop (`ant_uv`) are **not shipped**; they
+remain proposals in [fiber-c-abi.md](fiber-c-abi.md) and
+[c-abi-2.md](c-abi-2.md). The examples under `examples/` linked below are
+runnable against the current archives.
 
 ## 1. Choose your archive
 
@@ -19,7 +20,8 @@ one D compiler.
   thread with no initialisation. If your program brings its own threads
   and wants work tables and actors, stop here.
 - **`antfarm_runtime`** adds druntime and with it the worker pool: the
-  plain host, the group host, the fork-join dispatcher and Fibers. It
+  plain host, the group host and the fork-join dispatcher (C ABI exports
+  for Fibers remain a proposal; see section 6). It
   needs `af_druntime_init` once, on the thread that will control hosts,
   and attachment for other threads that use runtime services.
 
@@ -171,124 +173,92 @@ the Farm once before attaching and keep it in the context, as above.
 
 ## 6. Fibers on the host
 
-Fibers are cooperative tasks on D Fiber stacks, run by the pool's workers,
-that wait without blocking a worker. A body is a C function returning
-zero for completed or a 24-bit failure code; every wait is a call that
-returns a status.
+**Not shipped yet.** There is no `antfarm_fibers.h` header in ABI 2 today, and
+`af_api.fibers` is reserved (`NULL`). Managed Fibers remain a D API
+([ant_fibers/README.md](../../ant_fibers/README.md)).
 
-```c
-#include "antfarm_fibers.h"
-
-static uint32_t fetch_and_sum(void *context) {
-    struct job *job = context;
-    af_status s = af_fiber_event_wait(job->ready, 50ull * 1000 * 1000);
-    if (s == AF_FIBER_CANCELLED) { release(job); return 0; }   /* outcome cancelled, acknowledged */
-    if (s == AF_FIBER_TIMED_OUT) return ERR_TIMEOUT;           /* outcome failed, code ERR_TIMEOUT */
-    job->sum = add_up(job);
-    if (af_fiber_yield() == AF_FIBER_CANCELLED) { release(job); return 0; }
-    return 0;
-}
-
-af_fiber_domain_options domain_options;
-af_fiber_domain_options_default(&domain_options);
-af_fiber_domain *domain;
-af_host_attach_fibers(host, &domain_options, &domain);        /* step serves and retires it */
-
-af_fiber_event_create(domain, 0, &job.ready);                  /* auto-reset */
-af_fiber_spawn_options spawn;
-af_fiber_spawn_options_default(&spawn);
-spawn.tag = MODULE_TAG;
-af_fiber_handle task;
-af_fiber_spawn(domain, fetch_and_sum, &job, &spawn, &task);
-af_fiber_event_set(job.ready);                                 /* any thread, no attachment */
-af_host_wait_until(host, fiber_done, &task, AF_WAIT_FOREVER);  /* fiber_done: af_fiber_poll reports a terminal outcome */
-```
-
-Rules worth reading twice:
-
-- A body may migrate between workers at every wait. Keep nothing
-  thread-local across one: no `errno`, no `thread_local` address, no lock
-  held.
-- Cancellation is a status, not an error. Once a wait has returned
-  `AF_FIBER_CANCELLED`, every later wait returns it at once; the body
-  cleans up and returns. Its return value keeps its meaning: zero gives
-  outcome cancelled and disposition acknowledged, a code gives failed
-  with `cleanupFailed` and the code retained.
-- A handle is a 16-byte value. Copy it freely; a stale one reports
-  `AF_FIBER_STALE`.
-- Set, post, signal, poll and the blocking join work from any native
-  thread without attachment, like `af_host_wake`. Spawn and cancellation
-  requests need an attached thread. Waits are legal only inside a body.
-- Retirement runs on the control thread inside step. A body that never
-  reaches a wait holds its task open; bound such work yourself.
+The proposed C Fiber surface—status-returning waits, 16-byte generation-checked
+handles, sticky `AF_FIBER_CANCELLED`, host attachment (`af_host_attach_fibers`
+and `af_group_start_fibers`), and tagged reload draining—is specified in
+[fiber-c-abi.md](fiber-c-abi.md) (see [section 6](fiber-c-abi.md#6-hosting-from-c)
+for the proposed `af_host_attach_fibers` usage example and
+[section 5](fiber-c-abi.md#5-the-reload-rule) for the tagged reload protocol).
 
 ## 7. A reloadable module
 
 A program that hot-swaps code keeps a resident part, which owns the host
-and the Fiber domain, and a module it loads and unloads. The module gets
-the function table rather than importing from the executable, and every
-Fiber it spawns carries its tag.
+and archives, and a module (shared object or DLL) it loads and unloads.
+The module receives the function table from [antfarm_api.h](../../include/antfarm_api.h)
+rather than importing symbols from the executable—on Windows, a DLL cannot
+import from its host executable without exports.
+
+`af_api` has one pointer per header section:
+
+| `af_api` section | Header | Status in ABI 2 |
+| --- | --- | --- |
+| `core`, `actors`, `private_roots` | `antfarm.h`, `antfarm_actors.h`, `antfarm_private.h` | **Shipped** — always populated |
+| `runtime`, `forkjoin`, `groups` | `antfarm_runtime.h`, `antfarm_forkjoin.h`, `antfarm_groups.h` | **Shipped** — populated after `af_druntime_init()` succeeds (`NULL` before) |
+| `fibers`, `uv`, `reserved_sections[6]` | *(proposed)* | **Reserved** — always `NULL` today |
 
 Resident, at load:
 
 ```c
+#include "antfarm_api.h"
+
 const af_api *api = af_api_get();
-module_init(api, domain, generation_tag);     /* the module's own entry point */
+/* Or pass a copy of *api with selected section pointers set to NULL to withhold them. */
+module_init(api, host_farm);                  /* the module's own entry point */
 ```
 
 Module:
 
 ```c
+#include "antfarm_api.h"
+
 static const af_api *api;
-void module_init(const af_api *table, af_fiber_domain *domain, uint32_t tag) {
-    if (table->abi_version != 2 || table->fibers == NULL) fail();
-    if (table->fibers->size < sizeof(af_api_fibers)) fail();   /* older resident: check what you use */
+int module_init(const af_api *table, af_farm *farm) {
+    if (table == NULL || table->abi_version != 2 || table->core == NULL) return -1;
+    if (table->core->size < sizeof(af_api_core)) return -1;    /* older resident: check what you use */
     api = table;
-    af_fiber_spawn_options spawn;
-    api->fibers->spawn_options_default(&spawn);
-    spawn.tag = tag;
-    api->fibers->spawn(domain, tick, state, &spawn, NULL);
+    /* Call through api->core->*, api->actors->*, api->private_roots->*, etc.
+       Check api->runtime != NULL (and its size) before using runtime sections. */
+    return api->core->used_large_pages(farm) ? 1 : 0;
 }
 ```
 
-Resident, at reload:
+Resident, before unloading a module:
 
-1. Close its own gate on new spawns for the departing module.
-2. `af_fiber_cancel_tagged(domain, tag, &requested)`: every live task with
-   the tag wakes with `AF_FIBER_CANCELLED` at its wait or at its next
-   boundary.
-3. Keep stepping until `af_fiber_count_tagged(domain, tag, &n)` reports
-   zero. Retirement clears each task's body and context, so zero means no
-   pointer into the module remains anywhere in the domain, the recycle
-   pool included.
-4. Unload the module, load the new one, hand it the table and a new tag.
+1. Close the resident's gate on new work or registrations for the departing
+   module.
+2. Drain and retire every resource that holds a pointer into the module's
+   code or data: stop publishing its callbacks and completion hooks, drain
+   and finish any attachments, retire and reclaim its public actors, and
+   drain its private roots until live count is zero.
+3. Unload the module, load the new one, and hand it `af_api_get()`.
 
-What the rule relies on: nothing resident holds a module pointer across
-step 4. Per-spawn completion callbacks live in the same cleared record;
-domain-level handlers are the resident's. Pointers into the module can
-also reach the host through request data, actor states and hooks; those
-are the resident's to drain the same way.
+What the rule relies on: nothing resident holds a module callback or context
+pointer across step 3. (The proposed tagged-Fiber reload protocol for when
+`fibers` ships is in [fiber-c-abi.md](fiber-c-abi.md#5-the-reload-rule).)
 
 ## 8. Which thread may call what
 
 | Calls | Thread | Druntime attachment |
 |---|---|---|
 | Core: Farm, producers, views, actors, waves, private roots | any native thread | none |
-| Wake class: host wake and state, group wake, Fiber set, post, signal, poll and join | any native thread | none |
+| Wake class: host wake and state, group wake | any native thread | none |
 | Runtime control: init and shutdown; host create, step, wait, attach, close, abandon; group start, stop, close; dispatcher start, stop | the control thread | it initialised druntime |
-| Runtime services: root submission, for and reduce, Fiber spawn and cancellation requests | any thread | attach first, detach before exit |
-| Fiber boundaries: yield, sleep, await, event and semaphore waits, join from a Fiber, cancel current | inside a body only | not applicable |
-| GC control: collect, minimize, enable, disable | attached threads, outside callbacks and bodies | attached |
+| Runtime services: root submission, for and reduce | any thread | attach first, detach before exit |
+| GC control: collect, minimize, enable, disable | attached threads, outside callbacks | attached |
 
 Callbacks of every kind must not throw, `longjmp`, block on a worker, or
-keep their borrowed arguments.
+keep their borrowed arguments. (Thread rules for the proposed Fiber C API are
+in [fiber-c-abi.md](fiber-c-abi.md#4-which-thread-may-call-what).)
 
 ## 9. When something fails
 
 - A status other than `AF_OK` comes with a message from
   `af_last_error_message` on the thread that got it, and an OS error from
-  `af_last_os_error` when one applies. Inside a Fiber body, read it before
-  the next wait: the diagnostic is thread-local and the body may move.
+  `af_last_os_error` when one applies.
 - `AF_INVALID` is a contract you broke that the library could check.
   `AF_BUSY` is a precondition not yet met, usually on close; the message
   names the first blocker, and the call is safe to repeat.
@@ -306,14 +276,12 @@ keep their borrowed arguments.
 1. Stop publishing: quiesce every producer and every thread that wakes.
 2. Let work finish: wait until your own completion counts say so, then
    drain attachments and take every tracked outcome.
-3. Fibers: stop spawning, cancel what should not finish, step until the
-   domain reports drained and the count of unretired tasks is zero.
-4. Actors: request retirement of every owner, drive until retired,
+3. Actors: request retirement of every owner, drive until retired,
    reclaim.
-5. Return what you borrowed: unregister extra producers, unsubscribe and
+4. Return what you borrowed: unregister extra producers, unsubscribe and
    destroy external views, destroy waves.
-6. `af_host_close`, repeating on `AF_BUSY` after reading the message.
-7. `af_druntime_shutdown`, which refuses while any host or attachment is
+5. `af_host_close`, repeating on `AF_BUSY` after reading the message.
+6. `af_druntime_shutdown`, which refuses while any host or attachment is
    still open.
 
 `af_host_abandon` is the emergency exit: it stops workers, keeps the ring
@@ -328,18 +296,15 @@ rest on purpose.
 2. Check the fatal handler. A D `Error` in a runtime export used to come
    back as `AF_RUNTIME_ERROR`; it now aborts after the handler runs.
 3. Nothing else changes unless you opt in: `AF_COST_AUTO`, attachments,
-   `af_host_wait_until`, Fibers, the table.
+   `af_host_wait_until`, the `af_api` table.
 
 ## 12. Mistakes the first week brings
 
-- Calling a Fiber wait from a plain thread, or a control call from a
-  worker. Both are death cases on purpose.
+- Calling a control call (`af_host_*`, `af_group_*`, `af_dispatcher_*`)
+  from a worker thread or inside a callback. That is a death case on purpose.
 - Forgetting to wake after a write, then waiting for a parked consumer to
   notice.
-- Keeping `errno` or a thread-local pointer across a Fiber wait.
-- Treating `AF_FIBER_CANCELLED` as a failure and returning a code, which
-  records `cleanupFailed`. Return zero after cleanup.
-- Destroying a park after attaching it, or pumping it beside the host.
-- A resident that keeps a module's callback or context in its own tables
-  past the unload. The count rule covers the domain, not the resident.
-- Collecting garbage from inside a body or a callback.
+- Destroying a private park after attaching it, or pumping it beside the host.
+- A resident that keeps a module's callback, actor handler, or context in
+  its own tables past module unload.
+- Collecting garbage from inside a Farm callback or attachment hook.

@@ -8,6 +8,11 @@ importPaths "source"
 dependency "antfarm" path=".."
 dependency "threadpool" path="../threadpool"
 
+toolchainRequirements {
+    dmd ">=2.112.0"
+    ldc ">=1.42.0"
+}
+
 configuration "library" {
     targetType "library"
 }
@@ -20,10 +25,16 @@ configuration "unittest" {
     // fixtures) under any build type, so `dub run -c unittest` runs them.
     buildOptions "unittests"
     mainSourceFile "../tests/ant_fibers/smoke.d"
-    sourceFiles "../tests/ant_fibers/host_attach.d" \
+    sourceFiles "../tests/ant_fibers/test_rig.d" \
+        "../tests/ant_fibers/core_smoke.d" \
+        "../tests/ant_fibers/join_cancel_smoke.d" \
+        "../tests/ant_fibers/lifecycle_smoke.d" \
+        "../tests/ant_fibers/worker_smoke.d" \
+        "../tests/ant_fibers/host_attach.d" \
         "../tests/ant_fibers/semaphore.d" "../tests/ant_fibers/event.d" \
         "../tests/ant_fibers/wait_races.d" "../tests/ant_fibers/records.d" \
-        "../tests/ant_fibers/group_host.d"
+        "../tests/ant_fibers/group_host.d" \
+        "../tests/ant_fibers/scheduler_unit.d"
     importPaths "../tests/ant_fibers"
 }
 
@@ -32,6 +43,7 @@ configuration "stress" {
     // Correctness suites: keep assert checks in release builds too.
     buildRequirements "requireContracts"
     mainSourceFile "../tests/ant_fibers/stress.d"
+    sourceFiles "../tests/ant_fibers/test_rig.d"
     importPaths "../tests/ant_fibers"
 }
 
@@ -48,19 +60,27 @@ configuration "benchmark" {
 configuration "benchmark_mt" {
     targetType "executable"
     mainSourceFile "../tools/perf/ant_fibers/benchmark_mt.d"
+    sourceFiles "../tools/perf/ant_fibers/bench_common.d"
+    importPaths "../tools/perf/ant_fibers"
 }
 
 configuration "benchmark_vs_druntime" {
     targetType "executable"
     mainSourceFile "../tools/perf/ant_fibers/benchmark_vs_druntime.d"
+    sourceFiles "../tools/perf/ant_fibers/bench_common.d"
+    importPaths "../tools/perf/ant_fibers"
 }
 
 configuration "benchmark_farm_embed" {
     targetType "executable"
     mainSourceFile "../tools/perf/ant_fibers/benchmark_farm_embed.d"
+    sourceFiles "../tools/perf/ant_fibers/bench_common.d"
+    importPaths "../tools/perf/ant_fibers"
 }
 
 configuration "benchmark_actor_wave" {
     targetType "executable"
     mainSourceFile "../tools/perf/ant_fibers/actor_wave.d"
+    sourceFiles "../tools/perf/ant_fibers/bench_common.d"
+    importPaths "../tools/perf/ant_fibers"
 }

@@ -5,13 +5,13 @@ import antfarm.actors;
 import ant_fibers;
 import core.atomic;
 import core.lifetime : move;
+import core.stdc.stdio : printf;
 import core.thread : Thread;
 import core.time : MonoTime, hours, msecs, seconds, usecs;
 import std.exception : enforce;
+import test_rig : ConsumerGroup, Rig;
 
 enum taskCount = 256;
-shared int subscribed;
-shared int stopConsumers;
 shared int completedNormally;
 
 struct NotifierContext
@@ -36,52 +36,6 @@ struct TimerCancellationRaceContext
     shared int stop;
 }
 
-/// What `onCompletion` saw for one retired task. The handler copies what a
-/// test inspects while the task is still valid; `retire` recycles the task
-/// when the handler returns, so `task` is kept for identity comparison only.
-struct Retired
-{
-    FiberTask task;
-    FiberOutcome outcome;
-    CancellationDisposition cancellationDisposition;
-}
-
-/// Collects the tasks and lifecycle records a domain retires, in order.
-final class RetireLog
-{
-    Retired[] completions;
-    FiberLifecycleEvent[] records;
-
-    FiberDomainOptions options(size_t recordRetention = defaultRecordRetention)
-    {
-        FiberDomainOptions result;
-        result.recordRetention = recordRetention;
-        result.onCompletion = (FiberTask task) {
-            completions ~= Retired(task, task.outcome,
-                task.cancellationDisposition);
-        };
-        result.onRecord = (FiberLifecycleEvent event) { records ~= event; };
-        return result;
-    }
-
-    /// `domain.retire(maximum)`, returning the completions it delivered.
-    Retired[] retire(FiberDomain domain, size_t maximum = size_t.max)
-    {
-        immutable recycled = domain.retire(maximum);
-        auto taken = completions;
-        completions = null;
-        assert(taken.length == recycled);
-        return taken;
-    }
-
-    FiberLifecycleEvent[] takeRecords()
-    {
-        auto taken = records;
-        records = null;
-        return taken;
-    }
-}
-
 Thread notifierThread(NotifierContext* context)
 {
     return new Thread({
@@ -97,25 +51,15 @@ Thread notifierThread(NotifierContext* context)
 
 void handleReuseStress()
 {
-    auto farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
-    auto log = new RetireLog;
-    auto domain = new FiberDomain(farm, log.options);
-    ConsumerView view;
-    auto subscription = subscribeOrThrow(view, farm);
-    scope (exit) view.unsubscribe();
+    Rig rig;
+    rig.openLogged();
+    scope (exit) rig.close();
+    auto domain = rig.domain;
 
     auto first = domain.spawn({});
-    auto flushed = domain.flush(token);
-    assert(flushed == 1);
-    // This table contains exactly one Fiber activation.
-    auto consumed = view.consumeNext();
-    assert(consumed);
+    rig.stepOne();
     auto oldHandle = first.handle;
-    auto completed = log.retire(domain);
+    auto completed = rig.log.retire(domain);
     assert(completed.length == 1 && completed[0].task is first);
 
     shared int stop;
@@ -141,13 +85,10 @@ void handleReuseStress()
     {
         auto task = domain.spawn({});
         assert(task is first);
-        flushed = domain.flush(token);
-        assert(flushed == 1);
-        consumed = view.consumeNext();
-        assert(consumed);
-        completed = log.retire(domain);
+        rig.stepOne();
+        completed = rig.log.retire(domain);
         assert(completed.length == 1 && completed[0].task is task);
-        log.takeRecords();
+        rig.log.takeRecords();
     }
     atomicStore!(MemoryOrder.rel)(stop, 1);
     reader.join();
@@ -162,7 +103,7 @@ void shutdownAdmissionStress()
     auto token = farm.registerProducer(Tier.small);
     scope (exit) farm.unregisterProducer(token);
     ConsumerView view;
-    auto subscription = subscribeOrThrow(view, farm);
+    subscribeOrThrow(view, farm);
     scope (exit) view.unsubscribe();
     foreach (round; 0 .. 50)
     {
@@ -207,39 +148,24 @@ void shutdownAdmissionStress()
 void cancellationReturnRaceStress()
 {
     enum rounds = 2_000;
-    auto farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
-    auto log = new RetireLog;
-    auto domain = new FiberDomain(farm, log.options);
+    Rig rig;
+    rig.openLogged(subscribe: false);
+    scope (exit) rig.close();
+    auto domain = rig.domain;
+
+    ConsumerGroup consumers;
+    consumers.start(rig.farm, 1);
+    scope (exit) consumers.stop();
+
     shared uint entered;
     shared uint gate;
-    shared int stop;
-    auto consumer = new Thread({
-        ConsumerView view;
-        auto subscription = subscribeOrThrow(view, farm);
-        scope (exit) view.unsubscribe();
-        while (atomicLoad!(MemoryOrder.acq)(stop) == 0)
-            if (!view.consumeNext()) Thread.yield();
-        while (view.consumeNext()) {}
-    });
-    consumer.start();
-    scope (exit)
-    {
-        atomicStore!(MemoryOrder.rel)(stop, 1);
-        consumer.join();
-    }
-
     foreach (round; 1 .. rounds + 1)
     {
         auto task = domain.spawn({
             atomicStore!(MemoryOrder.rel)(entered, round);
             while (atomicLoad!(MemoryOrder.acq)(gate) < round) Thread.yield();
         });
-        auto flushed = domain.flush(token);
-        assert(flushed == 1);
+        assert(domain.flush(rig.token) == 1);
         while (atomicLoad!(MemoryOrder.acq)(entered) < round) Thread.yield();
         CancellationResult cancellation;
         if ((round & 1) == 0)
@@ -267,40 +193,23 @@ void cancellationReturnRaceStress()
             assert(task.cancellationDisposition
                 == CancellationDisposition.resultAbrogated);
         }
-        auto completed = log.retire(domain);
+        auto completed = rig.log.retire(domain);
         assert(completed.length == 1 && completed[0].task is task);
-        log.takeRecords();
+        rig.log.takeRecords();
     }
 }
 
 void managedJoinCompletionRaceStress()
 {
     enum rounds = 2_000;
-    auto farm = AntFarm.create(2, 8, 2, 0, 0, 1, 4096,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
-    auto domain = new FiberDomain(farm);
-    shared int stop;
-    Thread[2] consumers;
-    foreach (ref consumer; consumers)
-    {
-        consumer = new Thread({
-            ConsumerView view;
-            auto subscription = subscribeOrThrow(view, farm);
-            scope (exit) view.unsubscribe();
-            while (atomicLoad!(MemoryOrder.acq)(stop) == 0)
-                if (!view.consumeNext()) Thread.yield();
-            while (view.consumeNext()) {}
-        });
-        consumer.start();
-    }
-    scope (exit)
-    {
-        atomicStore!(MemoryOrder.rel)(stop, 1);
-        foreach (consumer; consumers) consumer.join();
-    }
+    Rig rig;
+    rig.open(consumers: 2, subscribe: false);
+    scope (exit) rig.close();
+    auto domain = rig.domain;
+
+    ConsumerGroup consumers;
+    consumers.start(rig.farm, 2);
+    scope (exit) consumers.stop();
 
     shared uint gate;
     shared uint joinStarted;
@@ -318,7 +227,7 @@ void managedJoinCompletionRaceStress()
         size_t published;
         while (published != 2)
         {
-            published += domain.flush(token, 1, DEFAULT_AVG_COST);
+            published += domain.flush(rig.token, 1, DEFAULT_AVG_COST);
             if (published != 2) Thread.yield();
         }
         while (atomicLoad!(MemoryOrder.acq)(joinStarted) < round)
@@ -327,7 +236,7 @@ void managedJoinCompletionRaceStress()
         atomicStore!(MemoryOrder.rel)(gate, round);
         while (!domain.drained)
         {
-            if (domain.ready != 0) domain.flush(token, 2, DEFAULT_AVG_COST);
+            if (domain.ready != 0) domain.flush(rig.token, 2, DEFAULT_AVG_COST);
             Thread.yield();
         }
         assert(target.terminated && joiner.terminated);
@@ -340,31 +249,14 @@ void managedJoinFanoutCancellationStress()
 {
     enum rounds = 100;
     enum width = 32;
-    auto farm = AntFarm.create(4, 8, 4, 0, 0, 1, 16_384,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
-    auto domain = new FiberDomain(farm);
-    shared int stop;
-    Thread[4] consumers;
-    foreach (ref consumer; consumers)
-    {
-        consumer = new Thread({
-            ConsumerView view;
-            auto subscription = subscribeOrThrow(view, farm);
-            scope (exit) view.unsubscribe();
-            while (atomicLoad!(MemoryOrder.acq)(stop) == 0)
-                if (!view.consumeNext()) Thread.yield();
-            while (view.consumeNext()) {}
-        });
-        consumer.start();
-    }
-    scope (exit)
-    {
-        atomicStore!(MemoryOrder.rel)(stop, 1);
-        foreach (consumer; consumers) consumer.join();
-    }
+    Rig rig;
+    rig.open(ringMiB: 4, consumers: 4, quotaSmall: 16_384, subscribe: false);
+    scope (exit) rig.close();
+    auto domain = rig.domain;
+
+    ConsumerGroup consumers;
+    consumers.start(rig.farm, 4);
+    scope (exit) consumers.stop();
 
     shared uint gate;
     shared uint started;
@@ -385,7 +277,7 @@ void managedJoinFanoutCancellationStress()
         size_t published;
         while (published != width + 1)
         {
-            published += domain.flush(token, 1, DEFAULT_AVG_COST);
+            published += domain.flush(rig.token, 1, DEFAULT_AVG_COST);
             if (published != width + 1) Thread.yield();
         }
         immutable expectedStarted = cast(uint)(round * width);
@@ -402,7 +294,7 @@ void managedJoinFanoutCancellationStress()
 
         while (!domain.drained)
         {
-            if (domain.ready != 0) domain.flush(token, 32, DEFAULT_AVG_COST);
+            if (domain.ready != 0) domain.flush(rig.token, 32, DEFAULT_AVG_COST);
             Thread.yield();
         }
         assert(target.outcome == FiberOutcome.completed);
@@ -416,16 +308,10 @@ void managedJoinFanoutCancellationStress()
 void timerCancellationRaceStress()
 {
     enum rounds = 2_000;
-    auto farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
-    auto log = new RetireLog;
-    auto domain = new FiberDomain(farm, log.options);
-    ConsumerView view;
-    auto subscription = subscribeOrThrow(view, farm);
-    scope (exit) view.unsubscribe();
+    Rig rig;
+    rig.openLogged();
+    scope (exit) rig.close();
+    auto domain = rig.domain;
 
     TimerCancellationRaceContext context;
     context.domain = domain;
@@ -447,8 +333,8 @@ void timerCancellationRaceStress()
                     Thread.yield();
                 }
             auto handle = cast(TaskHandle) context.handle;
-            auto submitted = context.domain.requestCancel(handle);
-            assert(submitted == CancellationSubmission.queued);
+            assert(context.domain.requestCancel(handle)
+                == CancellationSubmission.queued);
             atomicStore!(MemoryOrder.rel)(context.submissionDone, round);
         }
     });
@@ -489,10 +375,8 @@ void timerCancellationRaceStress()
     foreach (round; 1 .. rounds + 1)
     {
         auto task = domain.spawn({ FiberDomain.sleepFor(hours(1)); });
-        auto flushed = domain.flush(token);
-        assert(flushed == 1);
-        auto consumed = view.consumeNext();
-        assert(consumed && domain.waiting == 1 && domain.ready == 0);
+        rig.stepOne();
+        assert(domain.waiting == 1 && domain.ready == 0);
 
         context.handle = cast(shared TaskHandle) task.handle;
         atomicStore!(MemoryOrder.rel)(context.command, round);
@@ -518,19 +402,16 @@ void timerCancellationRaceStress()
             assert(false, "timer/cancellation race returned an impossible phase");
         assert(domain.waiting == 0 && domain.ready == 1);
         long unusedDeadline;
-        auto timerRemains = domain.nextTimerDeadline(unusedDeadline);
-        assert(!timerRemains);
+        assert(!domain.nextTimerDeadline(unusedDeadline));
 
-        flushed = domain.flush(token);
-        assert(flushed == 1);
-        consumed = view.consumeNext();
-        assert(consumed && task.terminated && domain.drained);
+        rig.stepOne();
+        assert(task.terminated && domain.drained);
         assert(task.outcome == FiberOutcome.cancelled);
         assert(task.cancellationDisposition
             == CancellationDisposition.acknowledged);
-        auto completed = log.retire(domain);
+        auto completed = rig.log.retire(domain);
         assert(completed.length == 1 && completed[0].task is task);
-        log.takeRecords();
+        rig.log.takeRecords();
     }
     assert(waitingWins != 0 && readyWins != 0);
 }
@@ -541,11 +422,6 @@ void lifecycleRetentionStress()
     enum tasksPerProducer = 250;
     enum totalTasks = producerCount * tasksPerProducer;
     enum retentionLimit = 256;
-    auto farm = AntFarm.create(4, 8, 1, 0, 0, 1, 16_384,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
     // The Director retires records (checked gapless in sequence order) and
     // terminal tasks in small batches while four threads spawn into
     // backpressure.
@@ -565,10 +441,10 @@ void lifecycleRetentionStress()
         assert(task.outcome == FiberOutcome.completed);
         ++tasksRetired;
     };
-    auto domain = new FiberDomain(farm, options);
-    ConsumerView view;
-    auto subscription = subscribeOrThrow(view, farm);
-    scope (exit) view.unsubscribe();
+    Rig rig;
+    rig.open(options, ringMiB: 4, quotaSmall: 16_384);
+    scope (exit) rig.close();
+    auto domain = rig.domain;
 
     shared uint producersDone;
     shared uint admitted;
@@ -610,8 +486,8 @@ void lifecycleRetentionStress()
     while (atomicLoad!(MemoryOrder.acq)(producersDone) != producerCount
         || !domain.drained || domain.retirementPending)
     {
-        if (domain.ready != 0) domain.flush(token);
-        view.consumeNext();
+        if (domain.ready != 0) domain.flush(rig.token);
+        rig.view.consumeNext();
         immutable before = recordsRetired;
         cast(void) domain.retire(3);
         assert(domain.reservedRecords <= retentionLimit);
@@ -666,38 +542,12 @@ void sharedDomainLaneStress()
         });
     }
 
-    shared uint subscribed;
-    shared int stopConsumers;
-    enum consumersPerFarm = 2;
-    Thread consumeFarm(AntFarm* farm)
-    {
-        return new Thread({
-            ConsumerView view;
-            auto subscription = subscribeOrThrow(view, farm);
-            atomicFetchAdd(subscribed, 1u);
-            scope (exit) view.unsubscribe();
-            while (atomicLoad!(MemoryOrder.acq)(stopConsumers) == 0)
-            {
-                if (!view.consumeNext())
-                    Thread.yield();
-            }
-            while (view.consumeNext()) {}
-        });
-    }
-    Thread[] consumers;
-    foreach (_; 0 .. consumersPerFarm)
-    {
-        consumers ~= consumeFarm(farmA);
-        consumers ~= consumeFarm(farmB);
-    }
-    foreach (consumer; consumers) consumer.start();
-    scope (exit)
-    {
-        atomicStore!(MemoryOrder.rel)(stopConsumers, 1);
-        foreach (consumer; consumers) consumer.join();
-    }
-    while (atomicLoad!(MemoryOrder.acq)(subscribed) != consumers.length)
-        Thread.yield();
+    ConsumerGroup consumersA, consumersB;
+    consumersA.start(farmA, 2, true);
+    scope (exit) consumersA.stop();
+    consumersB.start(farmB, 2, true);
+    scope (exit) consumersB.stop();
+
     auto spinStart = MonoTime.currTime;
     ulong spins;
     while (!domain.drained)
@@ -735,7 +585,8 @@ void sharedDomainLaneStress()
             assert(false, "sharedDomainLaneStress: drain stalled");
         }
     }
-    atomicStore!(MemoryOrder.rel)(stopConsumers, 1);
+    consumersA.stop();
+    consumersB.stop();
     assert(atomicLoad!(MemoryOrder.acq)(ran) == tasksPerLane * 2);
     assert(laneA.ready == 0 && laneB.ready == 0 && domain.ready == 0);
     assert(domain.retire() == tasksPerLane * 2);
@@ -904,34 +755,9 @@ void actorWaveGenerationStress()
     enforce(initiallyFlushed == streamCount,
         "actor-wave stress initial Fiber publication failed");
 
-    shared uint consumersSubscribed;
-    shared int stopConsumers;
-    Thread[consumerCount] consumers;
-    foreach (ref consumer; consumers)
-    {
-        consumer = new Thread({
-            ConsumerView view;
-            subscribeOrThrow(view, farm);
-            atomicFetchAdd(consumersSubscribed, 1u);
-            while (atomicLoad!(MemoryOrder.acq)(stopConsumers) == 0)
-            {
-                if (!view.consumeNext()) Thread.yield();
-            }
-            view.unsubscribe();
-        });
-        consumer.start();
-    }
-    while (atomicLoad!(MemoryOrder.acq)(consumersSubscribed) != consumerCount)
-        Thread.yield();
-    bool consumersJoined;
-    scope (exit)
-    {
-        if (!consumersJoined)
-        {
-            atomicStore!(MemoryOrder.rel)(stopConsumers, 1);
-            foreach (consumer; consumers) consumer.join();
-        }
-    }
+    ConsumerGroup consumers;
+    consumers.start(farm, consumerCount, true);
+    scope (exit) consumers.stop();
 
     auto deadline = MonoTime.currTime + 20.seconds;
     while (!domain.drained)
@@ -948,9 +774,7 @@ void actorWaveGenerationStress()
             enforce(false, "actorWaveGenerationStress: drain stalled");
     }
     domain.pollGenerationTriggers();
-    atomicStore!(MemoryOrder.rel)(stopConsumers, 1);
-    foreach (consumer; consumers) consumer.join();
-    consumersJoined = true;
+    consumers.stop();
 
     foreach (stream; 0 .. streamCount)
     {
@@ -1001,15 +825,10 @@ void actorWaveGenerationStress()
 void syncPrimitiveStress()
 {
     enum waiters = 32;
-    auto farm = AntFarm.create(4, 8, 2, 0, 0, 1, 16_384,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto domain = new FiberDomain(farm);
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
-    ConsumerView view;
-    subscribeOrThrow(view, farm);
-    scope (exit) view.unsubscribe();
+    Rig rig;
+    rig.open(ringMiB: 4, consumers: 2, quotaSmall: 16_384);
+    scope (exit) rig.close();
+    auto domain = rig.domain;
 
     auto sem = new FiberSemaphore(domain, 0);
     shared uint ran;
@@ -1023,8 +842,8 @@ void syncPrimitiveStress()
     ulong spins;
     while (domain.waiting != waiters)
     {
-        domain.flush(token);
-        if (!view.consumeNext())
+        domain.flush(rig.token);
+        if (!rig.view.consumeNext())
             Thread.yield();
         ++spins;
         if ((spins & 0x3FFF) == 0
@@ -1034,8 +853,8 @@ void syncPrimitiveStress()
     sem.post(waiters);
     while (!domain.drained)
     {
-        domain.flush(token);
-        if (!view.consumeNext())
+        domain.flush(rig.token);
+        if (!rig.view.consumeNext())
             Thread.yield();
         ++spins;
         if ((spins & 0x3FFF) == 0
@@ -1063,14 +882,16 @@ void semaphoreConservationStress()
     enum perProducer = 4_000;
     enum total = producers * perProducer;
     enum consumers = 16;
-    // One small producer token per worker.
-    auto farm = AntFarm.create(4, 8, 4, 0, 0, 4, 16_384,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
     size_t spawned, retired;
     FiberDomainOptions options;
     options.onCompletion = (FiberTask task) { ++retired; };
-    auto domain = new FiberDomain(farm, options);
+    // One small producer token per worker.
+    Rig rig;
+    rig.open(options, ringMiB: 4, consumers: 4, producers: 4,
+             quotaSmall: 16_384, subscribe: false, registerToken: false);
+    scope (exit) rig.close();
+    auto farm = rig.farm;
+    auto domain = rig.domain;
     auto sem = new FiberSemaphore(domain, 0);
     shared long taken, posted;
     shared int stop;
@@ -1092,6 +913,7 @@ void semaphoreConservationStress()
     }
 
     Thread[4] workers;
+    bool workersJoined;
     foreach (ref worker; workers)
     {
         worker = new Thread({
@@ -1111,6 +933,14 @@ void semaphoreConservationStress()
             farm.unregisterProducer(token);
         });
         worker.start();
+    }
+    scope (exit)
+    {
+        if (!workersJoined)
+        {
+            atomicStore!(MemoryOrder.rel)(stop, 1);
+            foreach (worker; workers) worker.join();
+        }
     }
 
     TaskHandle[consumers] live;
@@ -1162,6 +992,7 @@ void semaphoreConservationStress()
     }
     atomicStore!(MemoryOrder.rel)(stop, 1);
     foreach (worker; workers) worker.join();
+    workersJoined = true;
     enforce(atomicLoad(taken) + sem.available == total,
         "semaphore conservation stress: permits created or lost");
     enforce(sem.available == 0 && domain.waiting == 0,
@@ -1174,13 +1005,10 @@ void semaphoreConservationStress()
 
 void main()
 {
-    auto farm = AntFarm.create(4, 8, 4, 0, 0, 1, 16_384,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto log = new RetireLog;
-    auto domain = new FiberDomain(farm, log.options);
-    auto token = farm.registerProducer(Tier.small);
-    scope (exit) farm.unregisterProducer(token);
+    Rig rig;
+    rig.openLogged(ringMiB: 4, consumers: 4, quotaSmall: 16_384, subscribe: false);
+    scope (exit) rig.close();
+    auto domain = rig.domain;
 
     FiberTask[] tasks;
     foreach (i; 0 .. taskCount)
@@ -1192,28 +1020,13 @@ void main()
         });
     }
 
-    Thread[4] consumers;
-    foreach (i; 0 .. consumers.length)
-    {
-        consumers[i] = new Thread({
-            ConsumerView view;
-            auto subscription = subscribeOrThrow(view, farm);
-            atomicFetchAdd(subscribed, 1);
-            while (atomicLoad!(MemoryOrder.acq)(stopConsumers) == 0)
-            {
-                if (!view.consumeNext()) Thread.yield();
-            }
-            while (view.consumeNext()) {}
-            view.unsubscribe();
-        });
-        consumers[i].start();
-    }
-    while (atomicLoad!(MemoryOrder.acq)(subscribed) != consumers.length)
-        Thread.yield();
+    ConsumerGroup consumers;
+    consumers.start(rig.farm, 4, true);
+    scope (exit) consumers.stop();
 
     while (domain.ready != 0)
     {
-        if (domain.flush(token, 256, DEFAULT_AVG_COST) == 0) Thread.yield();
+        if (domain.flush(rig.token, 256, DEFAULT_AVG_COST) == 0) Thread.yield();
     }
     while (domain.waiting != taskCount) Thread.yield();
 
@@ -1233,14 +1046,13 @@ void main()
 
     while (!domain.drained)
     {
-        if (domain.ready != 0 && domain.flush(token, 256, DEFAULT_AVG_COST) == 0)
+        if (domain.ready != 0 && domain.flush(rig.token, 256, DEFAULT_AVG_COST) == 0)
             Thread.yield();
     }
-    atomicStore!(MemoryOrder.rel)(stopConsumers, 1);
-    foreach (thread; consumers) thread.join();
+    consumers.stop();
 
     // One retire delivers every record, then every terminal task.
-    auto outcomes = log.retire(domain);
+    auto outcomes = rig.log.retire(domain);
     assert(outcomes.length == taskCount);
     size_t cancelled, succeeded;
     foreach (task; outcomes)
@@ -1252,7 +1064,7 @@ void main()
     assert(cancelled == taskCount / 2);
     assert(succeeded == taskCount / 2);
     assert(atomicLoad(completedNormally) == taskCount / 2);
-    auto events = log.takeRecords();
+    auto events = rig.log.takeRecords();
     size_t admittedEvents, cancellationEvents, terminalEvents, failureEvents;
     ubyte[ulong] phase;
     foreach (event; events)
@@ -1302,6 +1114,5 @@ void main()
     syncPrimitiveStress();
     semaphoreConservationStress();
 
-    import core.stdc.stdio : printf;
     printf("fiber stress passed\n");
 }

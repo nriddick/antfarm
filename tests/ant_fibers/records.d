@@ -6,6 +6,7 @@ import core.atomic;
 import core.memory : GC;
 import core.thread : Thread;
 import core.time : MonoTime, seconds;
+import test_rig : ConsumerGroup, Rig;
 
 /// Lifecycle records live in a domain-owned ring, independent of task
 /// storage. Retirement stops at a ticketed but unpublished record; a record
@@ -20,45 +21,6 @@ void recordSmoke()
     throwingRecordHandler();
     throwingCompletionHandler();
     serviceThreadRetirement();
-}
-
-private struct Rig
-{
-    AntFarm* farm;
-    FiberDomain domain;
-    Token token;
-    ConsumerView view;
-
-    void open(FiberDomainOptions options, uint producers = 1)
-    {
-        farm = AntFarm.create(2, 8, 4, 0, 0, producers, 4096,
-                              DEFAULT_SMALL_TABLE_THRESHOLD, false);
-        domain = new FiberDomain(farm, options);
-        token = farm.registerProducer(Tier.small);
-        subscribeOrThrow(view, farm);
-    }
-
-    void close()
-    {
-        if (domain.options.retirement == FiberRetirement.serviceThreads
-            || domain.isDirectorThread)
-            domain.retire();
-        view.unsubscribe();
-        farm.unregisterProducer(token);
-        farm.destroy();
-    }
-
-    /// Run every admitted task to its end without retiring anything.
-    void run()
-    {
-        immutable deadline = MonoTime.currTime + 5.seconds;
-        while (!domain.drained)
-        {
-            assert(MonoTime.currTime < deadline, "record test fibers stalled");
-            domain.flush(token);
-            if (!view.consumeNext()) Thread.yield();
-        }
-    }
 }
 
 private shared int holdTerminal, terminalHeld, releaseTerminal;
@@ -85,7 +47,7 @@ private void unpublishedRecordStopsRetirement()
     options.onRecord = (FiberLifecycleEvent e) { seen ~= e; };
     options.onCompletion = (FiberTask) { ++recycled; };
     Rig rig;
-    rig.open(options);
+    rig.open(options, consumers: 4);
     scope (exit) rig.close();
     auto domain = rig.domain;
     atomicStore(holdTerminal, 0);
@@ -94,18 +56,9 @@ private void unpublishedRecordStopsRetirement()
     recordAfterTicketHook = &holdTerminalHook;
     scope (exit) recordAfterTicketHook = null;
 
-    shared int stop;
-    auto farm = rig.farm;
-    auto worker = new Thread({
-        ConsumerView view;
-        subscribeOrThrow(view, farm);
-        while (atomicLoad(stop) == 0)
-            if (!view.consumeNext()) Thread.yield();
-        while (view.consumeNext()) {}
-        view.unsubscribe();
-    });
-    worker.start();
-    scope (exit) { atomicStore(stop, 1); worker.join(); }
+    ConsumerGroup workers;
+    workers.start(rig.farm, 1);
+    scope (exit) workers.stop();
 
     auto x = domain.spawnHandle({});
     atomicStore(holdTerminal, 1);
@@ -149,20 +102,20 @@ private void recordOutlivesRecycledTask()
     FiberDomainOptions options;
     options.onRecord = (FiberLifecycleEvent e) { seen ~= e; };
     Rig rig;
-    rig.open(options);
+    rig.open(options, consumers: 4);
     scope (exit) rig.close();
     auto domain = rig.domain;
 
     auto failed = domain.spawnHandle({
         throw new Exception("record-held failure");
     });
-    rig.run();
+    rig.drain(32);
     // Records first: the admitted record, then the task is recycled.
     assert(domain.retire(1) == 1);
     assert(seen.length == 1 && domain.pendingRecords == 2);
     auto reused = domain.spawnHandle({});
     assert(!failed.current, "the recycled object now runs a new generation");
-    rig.run();
+    rig.drain(32);
     GC.collect();
     GC.collect();
     assert(domain.retire() == 1);
@@ -189,12 +142,12 @@ private void throwingRecordHandler()
         delivered ~= e.sequence;
     };
     Rig rig;
-    rig.open(options);
+    rig.open(options, consumers: 4);
     scope (exit) rig.close();
     auto domain = rig.domain;
     domain.spawn({});
     domain.spawn({});
-    rig.run();
+    rig.drain(32);
     bool threw;
     try
         domain.retire();
@@ -223,14 +176,14 @@ private void throwingCompletionHandler()
         order ~= task.handle;
     };
     Rig rig;
-    rig.open(options);
+    rig.open(options, consumers: 4);
     scope (exit) rig.close();
     auto domain = rig.domain;
     TaskHandle[4] spawned;
     foreach (i; 0 .. 3)
         spawned[i] = domain.spawnHandle({});
     failOn = spawned[1];
-    rig.run();
+    rig.drain(32);
     bool threw;
     try
         domain.retire();
@@ -239,7 +192,7 @@ private void throwingCompletionHandler()
     assert(threw && order == [spawned[0]]);
     assert(domain.pooled == 1 && domain.pendingCompletions == 2);
     spawned[3] = domain.spawnHandle({});
-    rig.run();
+    rig.drain(32);
     assert(domain.retire() == 3);
     assert(order == spawned[], "the backlog precedes newer completions");
 }
@@ -267,7 +220,7 @@ private void serviceThreadRetirement()
     };
     options.onCompletion = (FiberTask) { atomicFetchAdd(recycled, 1); };
     Rig rig;
-    rig.open(options, 3);
+    rig.open(options, consumers: 4, producers: 3);
     scope (exit) rig.close();
     auto domain = rig.domain;
     auto farm = rig.farm;

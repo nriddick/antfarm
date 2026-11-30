@@ -1,16 +1,18 @@
 module ant_fibers.semaphore_tests;
 
-import antfarm;
 import ant_fibers.scheduler;
-import core.thread : Thread;
-import core.time : MonoTime, hours, msecs;
+import core.atomic : atomicFetchAdd, atomicLoad;
+import core.time : hours, msecs;
+import test_rig : Rig;
 
-/// FiberSemaphore wake ownership: one wake per permit, a cancelled woken
-/// waiter passes its wake on, and a permit taken by a registration recheck
-/// is refunded when cancellation follows. One driver thread controls FIFO
-/// activation, so no worker can resume a waiter mid-schedule.
+/// FiberSemaphore basic waits and wake ownership: one wake per permit, a
+/// cancelled woken waiter passes its wake on, and a permit taken by a
+/// registration recheck is refunded when cancellation follows. One driver
+/// thread controls FIFO activation, so no worker can resume a waiter
+/// mid-schedule.
 void semaphoreCancellationSmoke()
 {
+    basicSemaphoreWaits();
     oneWakePerPermit();
     wokenWaiterCancelledPassesOn();
     registrationConsumeRefund();
@@ -19,61 +21,40 @@ void semaphoreCancellationSmoke()
     timedSemaphoreWaits();
 }
 
-private struct Rig
+private void basicSemaphoreWaits()
 {
-    AntFarm* farm;
-    FiberDomain domain;
-    Token token;
-    ConsumerView view;
+    Rig rig;
+    rig.open();
+    scope (exit) rig.close();
+    auto domain = rig.domain;
 
-    void open()
-    {
-        farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                              DEFAULT_SMALL_TABLE_THRESHOLD, false);
-        domain = new FiberDomain(farm);
-        token = farm.registerProducer(Tier.small);
-        subscribeOrThrow(view, farm);
-    }
+    auto sem = new FiberSemaphore(domain, 0);
+    shared uint semRan;
+    domain.spawn({
+        sem.wait();
+        atomicFetchAdd(semRan, 1u);
+    });
+    domain.spawn({
+        sem.wait();
+        atomicFetchAdd(semRan, 1u);
+    });
+    rig.drainUntil(2);
+    assert(domain.waiting == 2 && atomicLoad(semRan) == 0);
+    sem.post(2);
+    rig.drainUntil();
+    assert(atomicLoad(semRan) == 2);
+    assert(domain.retire() == 2);
 
-    void close()
-    {
-        domain.retire();
-        view.unsubscribe();
-        farm.unregisterProducer(token);
-        farm.destroy();
-    }
-
-    /// Flush the oldest activation and consume until `expected` has run.
-    void runOne(FiberTask expected)
-    {
-        immutable before = expected.resumeCount;
-        immutable deadline = MonoTime.currTime + msecs(2_000);
-        size_t flushed;
-        while (flushed == 0 && MonoTime.currTime < deadline)
-            flushed = domain.flush(token, 1);
-        assert(flushed == 1, "semaphore test could not publish activation");
-        while (expected.resumeCount == before && MonoTime.currTime < deadline)
-        {
-            view.consumeNext();
-            Thread.yield();
-        }
-        assert(expected.resumeCount == before + 1,
-            "semaphore test did not dispatch the expected FIFO waiter");
-    }
-
-    void drain()
-    {
-        immutable deadline = MonoTime.currTime + msecs(2_000);
-        while (!domain.drained && MonoTime.currTime < deadline)
-        {
-            domain.pollTimers();
-            domain.flush(token, 1);
-            view.consumeNext();
-            Thread.yield();
-        }
-        assert(domain.drained, "semaphore test fibers did not finish");
-        assert(domain.waiting == 0 && domain.ready == 0);
-    }
+    auto permits = new FiberSemaphore(domain, 2);
+    shared uint permitRan;
+    domain.spawn({
+        permits.wait();
+        permits.wait();
+        atomicFetchAdd(permitRan, 1u);
+    });
+    rig.drainUntil();
+    assert(atomicLoad(permitRan) == 1 && permits.available == 0);
+    assert(domain.retire() == 1);
 }
 
 private void oneWakePerPermit()

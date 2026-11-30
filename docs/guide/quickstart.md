@@ -32,9 +32,9 @@ Run it with `dub run --single first.d` from the repository root; it prints
 
 - `Dispatcher.start()` with no arguments takes every eligible processor:
   the calling thread is participant 0 and there is a pool worker for each
-  other processor, with one Farm per last-level-cache group underneath
+  other processor, sharing one Farm for foreign admission underneath
   ([forkjoin/README.md](../../forkjoin/README.md)). `start(cpus, options)`
-  chooses processors and tuning.
+  chooses processors and tuning (such as `DispatcherOptions.perGroup()`).
 - `forkJoinReduce!(fn, combine)(range, seed, grain)` splits the range in
   halves down to `grain` elements; the split points depend only on length
   and grain, so the result is the same for any participant count. `fn` and
@@ -180,8 +180,7 @@ The second program adds pool workers and a public actor service on a
 `FarmHost`:
 
 ```text
-dmd -g -i -I. -Iexamples -Ithreadpool/source examples/public_service.d -of=/tmp/public_service
-/tmp/public_service 0
+dub run --single examples/public_service.d -- 0
 ```
 
 Expected output, with exit status 0:
@@ -190,10 +189,9 @@ Expected output, with exit status 0:
 public service: 36 ordered replies, balance=234, workers=0, closing-callback-count=0
 ```
 
-The trailing `0` consumes on the calling thread; `/tmp/public_service 2` uses
+The trailing `0` consumes on the calling thread; `dub run --single examples/public_service.d -- 2` uses
 two pool workers in one LLC and prints `workers=2` with the same counts.
-LDC works with the same command (`ldc2 -g -i -I. -Iexamples -Ithreadpool/source
-examples/public_service.d -of=/tmp/public_service`). If the program prints
+Add `--compiler=ldc2` for LDC, or call the compiler directly (`dmd -g -i -I. -Iexamples -Ithreadpool/source examples/public_service.d -of=public_service`). If the program prints
 nothing or aborts, check the toolchain first.
 [../../examples/README.md](../../examples/README.md) lists the other programs and
 the Windows commands.

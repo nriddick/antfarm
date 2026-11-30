@@ -157,7 +157,7 @@ private void putFullGroups(ref ubyte[] b, ushort count)
 }
 
 private void putCpuSet(ref ubyte[] b, ushort group, ubyte lp, ubyte core, ubyte llc,
-    ubyte numa, ubyte eff, ubyte flags = 0)
+    ubyte numa, ubyte eff, ubyte flags = 0, ubyte schedClass = 0)
 {
     putU32(b, 32);
     putU32(b, 0);
@@ -169,7 +169,8 @@ private void putCpuSet(ref ubyte[] b, ushort group, ubyte lp, ubyte core, ubyte 
     putU8(b, numa);
     putU8(b, eff);
     putU8(b, flags);
-    putU32(b, 0);
+    putU8(b, schedClass);
+    putZeros(b, 3);
     putU64(b, 0);
 }
 
@@ -792,4 +793,22 @@ unittest
     assert(snap.processors[2].affinityExcluded);
     foreach (ref p; snap.processors)
         assert(!p.offlineAtDiscovery);
+}
+
+unittest
+{
+    // Windows CpuSet.SchedulingClass (offset 20) populates LogicalProcessor.perfRank
+    // and aggregates into LlcDomain.minPerfRank / maxPerfRank (0 is a valid rank).
+    ubyte[] cpu;
+    putCpuSet(cpu, 0, 0, 0, 0, 0, 1, 0, 0);
+    putCpuSet(cpu, 0, 1, 1, 0, 0, 1, 0, 3);
+    putCpuSet(cpu, 0, 2, 2, 1, 0, 1, 0, 5);
+    putCpuSet(cpu, 0, 3, 3, 1, 0, 1, 0, 7);
+    auto snap = parseWindowsTopology(cpu, null);
+    assert(snap.processors[0].perfRank == 0);
+    assert(snap.processors[1].perfRank == 3);
+    assert(snap.processors[2].perfRank == 5);
+    assert(snap.processors[3].perfRank == 7);
+    assert(snap.llcDomains[0].minPerfRank == 0 && snap.llcDomains[0].maxPerfRank == 3);
+    assert(snap.llcDomains[1].minPerfRank == 5 && snap.llcDomains[1].maxPerfRank == 7);
 }

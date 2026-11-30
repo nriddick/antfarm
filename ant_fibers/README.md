@@ -114,6 +114,17 @@ poll `retirementPending` on each pass. Do not call `retire` from a Fiber
 body: on the Director thread it is accepted and runs the handlers on that
 Fiber's stack.
 
+**Capacity bound (`recordRetention`):** Every `spawn` reserves 4 lifecycle
+record slots (held while the task is live and until it is retired) out of
+`FiberDomainOptions.recordRetention` (default **16,384** records, ~1.2 MiB).
+That caps the domain at **4,096 concurrent or unretired tasks** by default;
+spawning past the limit throws `FiberLifecycleBackpressure`, even when no
+`onRecord` handler is installed. Call `domain.retire()` periodically under
+`FiberRetirement.director` (or use `drainUntilEmpty`, `FarmHost.step()`, or
+`FiberRetirement.serviceThreads`), and raise `recordRetention` if you need
+more than 4,096 live tasks at once (see
+[Lifecycle and shutdown](#lifecycle-and-shutdown)).
+
 ## Fiber bodies
 
 A body may return normally, throw, or suspend at scheduler operations:

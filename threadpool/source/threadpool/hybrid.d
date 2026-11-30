@@ -40,6 +40,10 @@ enum IdleKind : uint
 struct WorkerRec
 {
     ushort llcIndex;
+    /// OS thread ID captured at worker startup (`gettid` on Linux,
+    /// `GetCurrentThreadId` on Windows); 0 before start. Valid only while
+    /// the pool is running.
+    ulong  osThreadId;
     bool   hasNumber;
     long   number;
     string label;
@@ -122,10 +126,7 @@ bool anyArmed() @nogc nothrow
     return false;
 }
 
-/// Wakes one armed or parked worker of group `llc` and returns true, or
-/// returns false when none of that group is armed. For work that only that
-/// group's workers can see, such as a table in that group's Farm.
-bool wakeOneArmedIn(ushort llc) @nogc nothrow
+private bool wakeOneArmedImpl(bool filterLlc)(ushort llc = 0) @nogc nothrow
 {
     version (ThreadpoolOs)
     {
@@ -139,7 +140,8 @@ bool wakeOneArmedIn(ushort llc) @nogc nothrow
                 auto bit = scan & -scan;
                 scan &= ~bit;
                 immutable index = cast(uint)(w * 64 + bsf(bit));
-                if (index >= gWorkers.length || gWorkers[index].llcIndex != llc) continue;
+                static if (filterLlc)
+                    if (index >= gWorkers.length || gWorkers[index].llcIndex != llc) continue;
                 if (cas(&gArmedBits[w], word, word & ~bit))
                 {
                     wakeWorker(index);
@@ -154,28 +156,12 @@ bool wakeOneArmedIn(ushort llc) @nogc nothrow
     return false;
 }
 
-unittest
+/// Wakes one armed or parked worker of group `llc` and returns true, or
+/// returns false when none of that group is armed. For work that only that
+/// group's workers can see, such as a table in that group's Farm.
+bool wakeOneArmedIn(ushort llc) @nogc nothrow
 {
-    // Mixed groups in one word: waking group 1 clears only group 1's bit.
-    auto savedWorkers = gWorkers;
-    auto savedBits = gArmedBits;
-    scope (exit) { gWorkers = savedWorkers; gArmedBits = savedBits; }
-    gWorkers = new WorkerRec[3];
-    gWorkers[0].llcIndex = 0;
-    gWorkers[1].llcIndex = 1;
-    gWorkers[2].llcIndex = 0;
-    gArmedBits = new shared(ulong)[1];
-    atomicStore(gArmedBits[0], 0b111UL);
-    assert(wakeOneArmedIn(1));
-    assert(atomicLoad(gArmedBits[0]) == 0b101UL);
-    assert(!wakeOneArmedIn(1), "no armed worker of group 1 left");
-    assert(wakeOneArmedIn(0));
-    assert(wakeOneArmedIn(0));
-    assert(!wakeOneArmedIn(0));
-    assert(atomicLoad(gArmedBits[0]) == 0);
-    assert(!anyArmed());
-    atomicStore(gArmedBits[0], 0b100UL);
-    assert(anyArmed() && wakeOneArmed() && !anyArmed());
+    return wakeOneArmedImpl!true(llc);
 }
 
 /// Wakes one armed or parked worker and returns true, or returns false when
@@ -183,25 +169,7 @@ unittest
 /// park at once, so a wake that lands in that window is not lost.
 bool wakeOneArmed() @nogc nothrow
 {
-    version (ThreadpoolOs)
-    {
-        import core.bitop : bsf;
-        foreach (w; 0 .. gArmedBits.length)
-        {
-            auto bits = atomicLoad!(MemoryOrder.raw)(gArmedBits[w]);
-            while (bits != 0)
-            {
-                auto bit = bits & -bits;
-                if (cas(&gArmedBits[w], bits, bits & ~bit))
-                {
-                    wakeWorker(cast(uint)(w * 64 + bsf(bit)));
-                    return true;
-                }
-                bits = atomicLoad!(MemoryOrder.raw)(gArmedBits[w]);
-            }
-        }
-    }
-    return false;
+    return wakeOneArmedImpl!false();
 }
 
 /// `true` = did work, retry immediately. `false` = idle, apply director policy.
@@ -365,26 +333,6 @@ long saturatingAdd(long a, long b) @nogc nothrow pure @safe
     return a + b;
 }
 
-/// Last grid point `<= now` (`epoch` if `now < epoch`) and the next strictly future point.
-void cadenceGrid(long now, long epoch, long period, out long beat, out long next) @nogc nothrow pure
-{
-    if (period <= 0)
-    {
-        beat = now;
-        next = now;
-        return;
-    }
-    if (now < epoch)
-    {
-        beat = epoch;
-        next = epoch;
-        return;
-    }
-    immutable n = (now - epoch) / period;
-    beat = epoch + n * period;
-    next = beat + period;
-}
-
 /// What `pollRound` tells the worker loop. The loop keeps the two facts it
 /// needs on the productive path, "work was done since the last idle poll" and
 /// "tell me about the next work found", in locals, so a body call that finds
@@ -399,12 +347,14 @@ enum Poll : uint
 /// The first work found in a readiness window: when it came, against the
 /// window's instant. Finding work is a look too, so when it is the first
 /// look after the instant it settles whether the worker was ready for it.
-void noteBurst(ref WorkerSelf self) @nogc nothrow
+/// `now` is the clock read just before the body call that found the work:
+/// the body returns only after running it, and a unit of work can run far
+/// longer than the 100 µs that separates ready from late.
+void noteBurst(ref WorkerSelf self, long now) @nogc nothrow
 {
     self.windowSawWork = true;
     if (self.workerIndex >= gTiming.length) return;
     auto t = &gTiming[self.workerIndex];
-    immutable now = MonoTime.currTime.ticks;
     countArrival(*t, now - self.windowAt);
     if (self.windowCrossed || now < self.windowAt) return;
     self.windowCrossed = true;
@@ -693,20 +643,25 @@ private uint nsToMs(ulong ns) @nogc nothrow pure @safe
     return cast(uint) ms;
 }
 
-void workerLoop(ref WorkerSelf self, ref shared(int) runFlag) @nogc nothrow
+/// Shared worker poll/arm/park loop. Inferred `@nogc nothrow` when `pump` is.
+package(threadpool) void runWorkerLoop(P)(P pump, ref WorkerSelf self, ref shared(int) runFlag)
 {
     version (ThreadpoolOs)
     {
-        auto body_ = gWorkerBody;
-        if (body_ is null)
-            body_ = &idleBody;
         bool worked, watch;
         while (atomicLoad!(MemoryOrder.acq)(runFlag))
         {
-            if (body_(&self))
+            // Only in a window that has seen no work: the time of a find.
+            immutable before = watch ? MonoTime.currTime.ticks : 0;
+            auto result = pump(&self);
+            static if (is(typeof(result) == bool))
+                immutable retry = result;
+            else
+                immutable retry = result.retry;
+            if (retry)
             {
                 worked = true;
-                if (watch) { watch = false; noteBurst(self); }
+                if (watch) { watch = false; noteBurst(self, before); }
                 continue;
             }
             // Polling, under `spin` or in a readiness window: no wake slot.
@@ -718,72 +673,38 @@ void workerLoop(ref WorkerSelf self, ref shared(int) runFlag) @nogc nothrow
             armWorkerBit(self.workerIndex);
             scope (exit) { disarmWorkerBit(self.workerIndex); cancelWorkerWait(self.workerIndex); }
             if (!atomicLoad!(MemoryOrder.acq)(runFlag)) break;
-            if (body_(&self))
+            result = pump(&self);
+            static if (is(typeof(result) == bool))
             {
-                worked = true;
-                continue;
+                if (result)
+                {
+                    worked = true;
+                    continue;
+                }
+                applyIdlePolicy(self, runFlag);
             }
-            applyIdlePolicy(self, runFlag);
+            else
+            {
+                if (result.retry)
+                {
+                    worked = true;
+                    continue;
+                }
+                applyIdlePolicy(self, runFlag, result.hasDeadline, result.deadlineTicks);
+            }
         }
+    }
+}
+
+void workerLoop(ref WorkerSelf self, ref shared(int) runFlag) @nogc nothrow
+{
+    version (ThreadpoolOs)
+    {
+        auto body_ = gWorkerBody;
+        if (body_ is null)
+            body_ = &idleBody;
+        runWorkerLoop(body_, self, runFlag);
         if (auto stop = gWorkerStop)
             stop(&self);
     }
-}
-
-unittest
-{
-    // scaleClock is exact wherever the naive product fits...
-    enum ns = 1_000_000_000L;
-    foreach (n; [0L, 1, 999, 123_456_789, 9_000_000_000])
-        foreach (tps; [10_000_000L, ns, 3_579_545])
-            assert(scaleClock(n, ns, tps) == n * tps / ns);
-    assert(scaleClock(-1_500_000, ns, 10_000_000) == -15_000);
-    // ...and correct where it wrapped: POSIX ticks are nanoseconds, so any
-    // span past long.max / 1e9 (~9.2 s) overflowed `n * 1e9`.
-    foreach (secs; [10L, 30, 3600])
-    {
-        assert(scaleClock(secs * ns, ns, ns) == secs * ns);
-        assert(scaleClock(secs * 10_000_000, 10_000_000, ns) == secs * ns);
-        assert(scaleClock(secs * ns, ns, 10_000_000) == secs * 10_000_000);
-    }
-    assert(scaleClock(long.max, 10_000_000, ns) == long.max);
-    assert(scaleClock(long.min, 10_000_000, ns) == -long.max);
-    assert(saturatingAdd(long.max - 1, 5) == long.max);
-    assert(saturatingAdd(long.min + 1, -5) == long.min);
-}
-
-unittest
-{
-    long beat, next;
-    cadenceGrid(5, 0, 10, beat, next);
-    assert(beat == 0 && next == 10);
-    cadenceGrid(10, 0, 10, beat, next);
-    assert(beat == 10 && next == 20);
-    cadenceGrid(25, 0, 10, beat, next);
-    assert(beat == 20 && next == 30);
-    cadenceGrid(3, 10, 10, beat, next);
-    assert(beat == 10 && next == 10);
-}
-
-unittest
-{
-    // The window is [at - lead, at + hold).
-    assert(readinessAt(0, expectNone, 15, 3) == Readiness.none);
-    assert(readinessAt(84, 100, 15, 3) == Readiness.park);
-    assert(readinessAt(85, 100, 15, 3) == Readiness.poll);
-    assert(readinessAt(100, 100, 15, 3) == Readiness.poll);
-    assert(readinessAt(102, 100, 15, 3) == Readiness.poll);
-    assert(readinessAt(103, 100, 15, 3) == Readiness.none, "the hold has run out");
-    assert(readinessAt(100, 100, 0, 0) == Readiness.none, "no lead and no hold: no window");
-    assert(readinessAt(50, 100, 0, 0) == Readiness.none, "and no park to the instant either");
-    assert(readinessAt(50, 100, 0, 3) == Readiness.park && readinessAt(100, 100, 0, 3) == Readiness.poll,
-        "a hold alone: wake at the instant, then poll");
-    // Instants near the ends of the clock do not wrap.
-    assert(readinessAt(0, long.max, 15, 3) == Readiness.park);
-    assert(readinessAt(long.max - 1, long.max, 15, long.max) == Readiness.poll);
-    assert(readinessAt(0, long.min + 1, long.max, 3) == Readiness.none);
-
-    immutable a = monoNanos();
-    immutable b = monoNanos();
-    assert(b >= a && a > 0);
 }

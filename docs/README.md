@@ -64,7 +64,7 @@ For contribution, start with [CONTRIBUTING.md](../CONTRIBUTING.md), then
 | --- | --- |
 | [quickstart.md](guide/quickstart.md) | run the first program on the dispatcher, see the same sum on the raw ring, then a public service on pinned workers |
 | [using-it-well.md](guide/using-it-well.md) | check correctness and tuning rules before building on the Farm |
-| [hosting.md](guide/hosting.md) | run actors on a `FarmHost`: setup, placement, waiting, teardown |
+| [hosting.md](guide/hosting.md) | run actors on a `FarmHost`: setup, placement, waiting, teardown, composing layers on one pool |
 | [scaling-groups.md](guide/scaling-groups.md) | cross a second LLC group: what it costs, `GroupHost`, the host loop against a hand-written one, tuning cheap work |
 | [choosing-work.md](guide/choosing-work.md) | pick payload, public actor, actor wave, private hierarchy, fork-join tree, or Fiber |
 | [parallel-loops.md](guide/parallel-loops.md) | compose ranges, choose grains, and join parallel regions |
@@ -95,7 +95,7 @@ For contribution, start with [CONTRIBUTING.md](../CONTRIBUTING.md), then
 | [design/event-loop.md](design/event-loop.md) | see the 2.2.x design of one libuv loop thread beside the pool: the slot ring, the loop thread and its placement, credits, cancellation, completion delivery and close, where the implementation departed from the plan, the UDP sockets of 2.2.0 (section 9), the `@safe` surface and its trusted contract (9.12) and the TCP streams of 2.2.1 (section 10) |
 | [design/fiber-c-abi.md](design/fiber-c-abi.md) | see which Fiber functionality should cross the C ABI, its shape there (status-returning waits, value handles, bodies cleared at retirement) and the reload rule for a hot-swapped module |
 | [design/c-abi-2.md](design/c-abi-2.md) | see C ABI 2, built in part: what ABI 1 cannot absorb (option structures that negotiate their version, one generated function table for modules, a D `Error` aborting at every export), the additions per header and which are built, the migration from ABI 1 and the validation plan |
-| [design/c-abi-2-onboarding.md](design/c-abi-2-onboarding.md) | read the onboarding guide for ABI 2: archives, build and link, a host with workers, actors and parks, Fibers and a reloadable module (proposed), thread rules, failures and teardown |
+| [design/c-abi-2-onboarding.md](design/c-abi-2-onboarding.md) | read the onboarding guide for ABI 2: archives, build and link, a host with workers, actors and parks, the `af_api` module table (shipped; Fibers proposed), thread rules, failures and teardown |
 | [../ant_uv/README.md](../ant_uv/README.md) | use `ant_uv`: create the loop, submit file and timer requests, open UDP sockets and TCP streams, use the `@safe` surface, wait from Fibers, cancel and close |
 
 ## Development
@@ -148,6 +148,6 @@ For contribution, start with [CONTRIBUTING.md](../CONTRIBUTING.md), then
 | Loading files through the loop: the load, use and unload pattern and the choice of allocator | [guide/loading-files.md](guide/loading-files.md) |
 | Test suites (`tests/farm`, `tests/actors`, `tests/private`, `tests/threadpool`, `tests/ant_fibers`) | [development/testing.md](development/testing.md), and a suite's README where it has one |
 | Benchmark harness and optimization gate | [tools/perf/README.md](../tools/perf/README.md) |
-| What changed in each candidate and its compatibility notes | [CHANGELOG.md](../CHANGELOG.md) (current and latest release), [releases/](releases/) (older) |
+| What changed in each candidate and its compatibility notes | [CHANGELOG.md](../CHANGELOG.md) (current `2.2.x` and latest `2.1.1`), [releases/](releases/) ([2.1.0](releases/2.1.md), [2.0.0](releases/2.0.md), [1.9.x](releases/1.9.md), [1.8.x](releases/1.8.md), [1.7 and earlier](releases/1.7-and-earlier.md)) |
 | Remaining and deferred work | [ROADMAP.md](../ROADMAP.md) |
 | Threadpool (with FarmHost) and Fibers package entries | [threadpool/README.md](../threadpool/README.md), [ant_fibers/README.md](../ant_fibers/README.md) |

@@ -5,9 +5,6 @@
 #include <string.h>
 static af_dispatcher *dispatch;
 static void ok(af_status s) { if (s) { fprintf(stderr, "%u: %s\n", s, af_last_error_message()); abort(); } }
-static void fatal_notice(const char *s, size_t n, void *ctx) {
-    (void)ctx; fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)n, s); fflush(stderr);
-}
 typedef struct fib { af_node node; struct fib *kids; uint64_t value; unsigned n; } fib;
 static af_node *fib_run(af_node *);
 static af_node *fib_join(af_node *node) {
@@ -132,7 +129,7 @@ int main(int argc,char **argv) {
 #endif
     af_dispatcher *bad=(af_dispatcher *)(uintptr_t)1;
     CHECK(af_dispatcher_start(NULL,NULL,0,&bad)==AF_INVALID && bad==NULL);
-    ok(af_druntime_init()); af_set_fatal_handler(fatal_notice,NULL);
+    ok(af_druntime_init()); af_set_fatal_handler(af_test_fatal_observer, NULL);
     size_t count; ok(af_processors(NULL,0,&count)); CHECK(count>0);
     af_processor *cpus=(af_processor *)malloc(count*sizeof *cpus); CHECK(cpus);
     if (count>1) { size_t needed; CHECK(af_processors(cpus,1,&needed)==AF_FULL && needed==count); }

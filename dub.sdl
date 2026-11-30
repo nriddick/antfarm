@@ -31,6 +31,10 @@ configuration "all-write-check" {
 configuration "unittest" {
 	targetType "executable"
 	mainSourceFile "tests/farm/antfarm_test.d"
+	importPaths "tests/farm"
+	sourceFiles "tests/farm/farm_common.d" "tests/farm/farm_sanity_test.d" \
+		"tests/farm/farm_concurrent_test.d" "tests/farm/farm_compact_uniform_test.d" \
+		"tests/farm/farm_actor_smoke_test.d"
 }
 
 configuration "mimalloc-v3" {

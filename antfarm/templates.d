@@ -43,6 +43,31 @@ import std.range.primitives : ElementType, empty, front, hasLength,
     isForwardRange, isInputRange, isRandomAccessRange, hasSlicing, popFront, popFrontN, save;
 import std.typecons : Tuple, tuple;
 
+package(antfarm) enum suitableRange(R) = isRandomAccessRange!R && hasLength!R && hasSlicing!R;
+
+package(antfarm) size_t ceilDiv(size_t n, size_t d) pure nothrow @nogc @safe
+{
+    return n / d + (n % d != 0);
+}
+
+package(antfarm) T loadRawStruct(T)(const(ulong)* src) nothrow @nogc @system
+{
+    enum words = (T.sizeof + 7) / 8;
+    ulong[words] copy = void;
+    foreach (i; 0 .. words)
+        copy[i] = atomicLoad!(MemoryOrder.raw)(*cast(shared ulong*)(src + i));
+    T value = void;
+    memcpy(cast(void*) &value, copy.ptr, T.sizeof);
+    return value;
+}
+
+package(antfarm) T loadBody(T)(PayloadBody body, string mismatchMsg) nothrow @nogc @system
+{
+    enum words = (T.sizeof + 7) / 8;
+    if (body.length != words) fatal(mismatchMsg);
+    return loadRawStruct!T(body.ptr);
+}
+
 /// Packed body length, in ulongs, of `fn`'s packed parameter list.
 template packedLen(alias fn)
 {
@@ -222,8 +247,7 @@ struct PayloadGrainRange(alias fn, AR)
         if (granularity == 0) fatal("payload grain must be positive");
         source = input;
         grain = granularity;
-        immutable n = cast(size_t) source.length;
-        count = n / grain + (n % grain != 0);
+        count = ceilDiv(cast(size_t) source.length, grain);
     }
     /// Copied descriptor width, independent of grain and final tail length.
     enum ulong fixedPayloadLength = (AR.sizeof + 7) / 8;
@@ -256,13 +280,7 @@ struct PayloadGrainRange(alias fn, AR)
     }
     private static extern(C) void invoke(const(ulong)* bodyPtr, size_t bodyWords) nothrow @nogc @system
     {
-        auto body = bodyPtr[0 .. bodyWords];
-        if (body.length != fixedPayloadLength) fatal("payload grain body length mismatch");
-        ulong[fixedPayloadLength] copy;
-        foreach(i; 0 .. copy.length)
-            copy[i] = atomicLoad!(MemoryOrder.raw)(*cast(shared ulong*)(body.ptr + i));
-        AR block = void;
-        memcpy(&block, copy.ptr, AR.sizeof);
+        auto block = loadBody!AR(bodyPtr[0 .. bodyWords], "payload grain body length mismatch");
         foreach (i; 0 .. block.length)
         {
             static if (Parameters!fn.length == 0) fn();
@@ -285,7 +303,7 @@ struct PayloadGrainRange(alias fn, AR)
 /// positive; the final payload handles the short tail. Publication counts and
 /// popFrontN are measured in grains. Omit grain for minimal per-element packing.
 auto payloadRange(alias fn, AR)(AR args, size_t grain) nothrow @nogc @system
-    if (isRandomAccessRange!AR && hasLength!AR && hasSlicing!AR)
+    if (suitableRange!AR)
 {
     return PayloadGrainRange!(fn, AR)(args, grain);
 }
@@ -377,14 +395,7 @@ private auto decodeArgs(alias fn, size_t i = 0)(
         alias T = P[i];
         // Body words are ring slots. Load them raw; a plain `body[i]` is a
         // non-atomic read of the same object write() store-raws.
-        enum size_t off = paramOffset!(fn, i);
-        enum size_t nwords = (T.sizeof + 7) / 8;
-        ulong[nwords] words = void;
-        foreach (w; 0 .. nwords)
-            words[w] = atomicLoad!(MemoryOrder.raw)(
-                *cast(shared ulong*)(body.ptr + off + w));
-        T val = void;
-        memcpy(cast(void*) &val, words.ptr, T.sizeof);
+        auto val = loadRawStruct!T(body.ptr + paramOffset!(fn, i));
         return tuple(val, decodeArgs!(fn, i + 1)(body).expand);
     }
 }

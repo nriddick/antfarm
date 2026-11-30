@@ -73,12 +73,9 @@ static void exercise_attached(unsigned workers) {
     CHECK(af_host_close(host) == AF_OK); /* destroys the park */
     printf("C private host passed: %u workers, park transferred to the host\n", workers);
 }
-static void fatal_notice(const char *s, size_t n, void *context) {
-    (void)context; fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)n, s); fflush(stderr);
-}
 /* Death cases: the caller's pump or destroy of a transferred park. */
 static int transferred(const char *which) {
-    af_set_fatal_handler(fatal_notice, NULL);
+    af_set_fatal_handler(af_test_fatal_observer, NULL);
     af_host_options hopt; af_host_options_default(&hopt); hopt.workers = 0;
     af_host *host = NULL; CHECK(af_host_create(&hopt, &host) == AF_OK);
     af_farm *farm = af_host_farm(host);

@@ -316,6 +316,23 @@ retirement, refers to it. With section 2's cleared record, that is exactly
    the domain, including in the recycle pool.
 4. The module unloads.
 
+Through the proposed `fibers` section of `af_api` ([c-abi-2.md](c-abi-2.md#antfarm_apih)),
+a module checks `table->fibers != NULL` and `table->fibers->size >= sizeof(af_api_fibers)`
+before spawning with the generation tag the resident passes to its entry point:
+
+```c
+static const af_api *api;
+void module_init(const af_api *table, af_fiber_domain *domain, uint32_t tag) {
+    if (table->abi_version != 2 || table->fibers == NULL) fail();
+    if (table->fibers->size < sizeof(af_api_fibers)) fail();
+    api = table;
+    af_fiber_spawn_options spawn;
+    api->fibers->spawn_options_default(&spawn);
+    spawn.tag = tag;
+    api->fibers->spawn(domain, tick, state, &spawn, NULL);
+}
+```
+
 What can hold step 3 open is what holds any cancellation open: a body that
 never reaches a boundary. The resident bounds that as it bounds any
 runaway work; the ABI cannot. A body parked on an application signal
@@ -353,8 +370,38 @@ two are worth exporting now.
   Teardown is the domain's `begin_shutdown`, `drained`, `retire`, then
   `af_group_stop_workers` and `af_group_close` as today; `af_group_close`
   returns `AF_BUSY` while the domain exists.
-- **FarmHost** (`attachFiberDomain`) stays D-only. The C `af_host` has no
-  attachment surface, and nothing asks for one.
+- **FarmHost** (`attachFiberDomain`) was initially left D-only in this sketch;
+  [c-abi-2.md](c-abi-2.md#antfarm_fibersh) proposes `af_host_attach_fibers`
+  for the plain C host as well, served and retired from `af_host_step` /
+  `af_host_wait_until`:
+
+```c
+#include "antfarm_fibers.h"
+
+static uint32_t fetch_and_sum(void *context) {
+    struct job *job = context;
+    af_status s = af_fiber_event_wait(job->ready, 50ull * 1000 * 1000);
+    if (s == AF_FIBER_CANCELLED) { release(job); return 0; }   /* outcome cancelled, acknowledged */
+    if (s == AF_FIBER_TIMED_OUT) return ERR_TIMEOUT;           /* outcome failed, code ERR_TIMEOUT */
+    job->sum = add_up(job);
+    if (af_fiber_yield() == AF_FIBER_CANCELLED) { release(job); return 0; }
+    return 0;
+}
+
+af_fiber_domain_options domain_options;
+af_fiber_domain_options_default(&domain_options);
+af_fiber_domain *domain;
+af_host_attach_fibers(host, &domain_options, &domain);        /* step serves and retires it */
+
+af_fiber_event_create(domain, 0, &job.ready);                  /* auto-reset */
+af_fiber_spawn_options spawn;
+af_fiber_spawn_options_default(&spawn);
+spawn.tag = MODULE_TAG;
+af_fiber_handle task;
+af_fiber_spawn(domain, fetch_and_sum, &job, &spawn, &task);
+af_fiber_event_set(job.ready);                                 /* any thread, no attachment */
+af_host_wait_until(host, fiber_done, &task, AF_WAIT_FOREVER);  /* fiber_done: af_fiber_poll reports a terminal outcome */
+```
 
 Runtime shutdown counts domains, events and semaphores as it counts hosts
 and completions: `af_druntime_shutdown` returns `AF_BUSY` while any

@@ -266,16 +266,6 @@ private struct ProducerMutex
     }
 }
 
-private void* afAlignedAlloc(size_t bytes) nothrow @nogc @system
-{
-    return allocateAligned64(bytes);
-}
-
-private void afAlignedFree(void* p) nothrow @nogc @system
-{
-    freeAligned64(p);
-}
-
 /// `ANTFARM_HUGE_PAGES=0` forces 4K; `=1` forces huge pages. Unset or empty
 /// keeps `requested`. Any other value clears `valid` so a typo cannot
 /// silently select the wrong backing (`create` makes that fatal).
@@ -314,48 +304,37 @@ private void* mapMagicBuffer(size_t bytes, bool hugePages, ref FarmCreateError e
         if (hugePages)
             return mapMagicBufferWindowsLarge(bytes, error);
 
+        void* winFailed(string detail, HANDLE sec = null, void* view = null,
+                        void* p1 = null, void* p2 = null)
+        {
+            // Capture GetLastError before cleanup calls overwrite it.
+            mapFailedWin(error, detail);
+            if (sec !is null) CloseHandle(sec);
+            if (view !is null) UnmapViewOfFile(view);
+            if (p1 !is null) VirtualFree(p1, 0, MEM_RELEASE);
+            if (p2 !is null) VirtualFree(p2, 0, MEM_RELEASE);
+            return null;
+        }
         auto p = pVirtualAlloc2(null, null, 2 * bytes,
             MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, null, 0);
         if (p is null)
-            return mapFailedWin(error, "antfarm: VirtualAlloc2 placeholder reserve failed");
+            return winFailed("antfarm: VirtualAlloc2 placeholder reserve failed");
         if (!VirtualFree(p, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER))
-        {
-            mapFailedWin(error, "antfarm: VirtualFree placeholder split failed");
-            VirtualFree(p, 0, MEM_RELEASE);
-            return null;
-        }
+            return winFailed("antfarm: VirtualFree placeholder split failed", null, null, p);
         // Two placeholders now: [p, p+bytes) and [p+bytes, p+2*bytes).
+        auto p2 = cast(char*) p + bytes;
         auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, null, PAGE_READWRITE,
             cast(DWORD)(bytes >> 32), cast(DWORD) bytes, null);
         if (section is null)
-        {
-            mapFailedWin(error, "antfarm: CreateFileMapping failed");
-            VirtualFree(p, 0, MEM_RELEASE);
-            VirtualFree(cast(char*) p + bytes, 0, MEM_RELEASE);
-            return null;
-        }
-
+            return winFailed("antfarm: CreateFileMapping failed", null, null, p, p2);
         auto v1 = pMapViewOfFile3(section, null, p, 0, bytes,
             MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, null, 0);
         if (v1 is null)
-        {
-            // Capture before the second map or CloseHandle overwrites it.
-            mapFailedWin(error, "antfarm: MapViewOfFile3 dual map failed");
-            CloseHandle(section);
-            VirtualFree(p, 0, MEM_RELEASE);
-            VirtualFree(cast(char*) p + bytes, 0, MEM_RELEASE);
-            return null;
-        }
-        auto v2 = pMapViewOfFile3(section, null, cast(char*) p + bytes, 0, bytes,
+            return winFailed("antfarm: MapViewOfFile3 dual map failed", section, null, p, p2);
+        auto v2 = pMapViewOfFile3(section, null, p2, 0, bytes,
             MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, null, 0);
         if (v2 is null)
-        {
-            mapFailedWin(error, "antfarm: MapViewOfFile3 dual map failed");
-            CloseHandle(section);
-            UnmapViewOfFile(v1);
-            VirtualFree(cast(char*) p + bytes, 0, MEM_RELEASE);
-            return null;
-        }
+            return winFailed("antfarm: MapViewOfFile3 dual map failed", section, v1, null, p2);
         CloseHandle(section);
         return v1;
     }
@@ -692,7 +671,9 @@ extern(C) alias Callback = void function(const(ulong)* body, size_t bodyWords)
 // This TLS guard covers claimed runs and completion hooks in every build.
 private bool farmCallbackActive;
 
-package bool inFarmCallback() nothrow @nogc @safe
+/// True while executing inside a Farm payload or table-completion callback
+/// on the calling thread (SPEC 7c: callbacks must not re-enter ConsumerView).
+bool inFarmCallback() nothrow @nogc @safe
 {
     return farmCallbackActive;
 }
@@ -749,60 +730,36 @@ static assert(TableCompletionHook.sizeof == 16);
 static assert(TableCompletionHook.context.offsetof == 0);
 static assert(TableCompletionHook.call.offsetof == 8);
 
-/// Uniform tables (spec 2g) share Call in extension word 5. Kind 1 has
-/// indexed bare bodies; kind 2 also stores Tblen >= 1 in word 6 and omits
-/// indexes. Thead word 2 packs Tlen, kind and cost (spec 2e).
-private enum TableKind : uint
+/// How a table's records are stored; also the Thead word-2 kind code (spec 2e-2g).
+/// Uniform tables share Call in extension word 5; uniformFixed also stores
+/// Tblen >= 1 in word 6 and omits Tindex.
+private enum TableLayout : ubyte
 {
-    perPayload = 0,
-    uniformCall = 1,
-    uniformCallAndLength = 2,
+    compact = 0,      /// [Call][Pbody] per payload, indexed, 2f
+    uniform = 1,      /// [Pbody] per payload, indexed, 2g
+    uniformFixed = 2, /// [Pbody] per payload, index-free, 2g
 }
-/// Thead extension words for uniformCall / uniformCallAndLength tables.
-private enum ulong UNIFORM_EXT = 1;
-private enum ulong UNIFORM_FIXED_EXT = 2;
-
-/// How a table's records are stored, decoded from the Thead kind.
-private enum TableLayout : uint
-{
-    compact,      /// [Call][Pbody] per payload, 2f
-    uniform,      /// [Pbody] per payload, indexed, 2g
-    uniformFixed, /// [Pbody] per payload, index-free, 2g
-}
+/// Thead extension words for uniform / uniformFixed tables.
+private enum ulong UNIFORM_EXT = TableLayout.uniform;
+private enum ulong UNIFORM_FIXED_EXT = TableLayout.uniformFixed;
 
 private TableLayout tableLayoutOf(ulong word) pure nothrow @nogc @safe
 {
     immutable kind = cast(ubyte)(word >> 32);
-    assert(kind <= TableKind.uniformCallAndLength);
-    if (kind == TableKind.uniformCallAndLength) return TableLayout.uniformFixed;
-    if (kind == TableKind.uniformCall) return TableLayout.uniform;
-    return TableLayout.compact;
-}
-
-private TableKind tableKindOf(TableLayout layout) pure nothrow @nogc @safe
-{
-    return layout == TableLayout.uniform ? TableKind.uniformCall
-        : layout == TableLayout.uniformFixed ? TableKind.uniformCallAndLength
-        : TableKind.perPayload;
+    assert(kind <= TableLayout.uniformFixed);
+    return cast(TableLayout) kind;
 }
 
 /// Thead extension words of `layout`.
 private ulong extWordsOf(TableLayout layout) pure nothrow @nogc @safe
 {
-    return layout == TableLayout.uniform ? UNIFORM_EXT
-        : layout == TableLayout.uniformFixed ? UNIFORM_FIXED_EXT : 0;
+    return cast(ulong) layout;
 }
 
 /// Tindex words of a table of `n` payloads.
-private ulong indexWordsOf(TableLayout layout, ulong n)
-        pure nothrow @nogc @safe
+private ulong indexWordsOf(TableLayout layout, ulong n) pure nothrow @nogc @safe
 {
-    final switch (layout)
-    {
-    case TableLayout.compact: return n;
-    case TableLayout.uniform: return n;
-    case TableLayout.uniformFixed: return 0;
-    }
+    return layout == TableLayout.uniformFixed ? 0 : n;
 }
 
 /// Per-record words besides the body in `layout`.
@@ -1184,18 +1141,10 @@ private ulong tableBaseWords(uint sq) pure nothrow @nogc @safe
 
 /// Table size in ulongs: Thead + extension and index words (`headWords`) +
 /// pads + Tprogress + Tcount + payloads + end pad.
-private ulong tableSizeChecked(ulong headWords, ulong sq, ulong psum) nothrow @nogc @system
+private ulong tableSizeChecked(ulong headWords, uint sq, ulong psum) nothrow @nogc @system
 {
-    ulong s = THEAD_LEN;
-    s = addChecked(s, headWords, "table size overflow");
-    s = addChecked(s, PROG_PAD, "table size overflow");
-    s = addChecked(s, 1, "table size overflow");
-    s = addChecked(s, 7, "table size overflow");
-    if (sq > ulong.max / 8) fatal("table size overflow");
-    s = addChecked(s, 8 * sq, "table size overflow");
-    s = addChecked(s, psum, "table size overflow");
-    s = addChecked(s, END_PAD, "table size overflow");
-    return s;
+    immutable s = addChecked(tableBaseWords(sq), headWords, "table size overflow");
+    return addChecked(s, psum, "table size overflow");
 }
 
 /// Hash of (slot, Reqs_p). Never zero: 0 is the invalid-slot sentinel.
@@ -1393,7 +1342,7 @@ struct AntFarm
         auto p = mapMagicBuffer(bytes, hugePages, *err);
         if (p is null) return null;
 
-        auto mem = afAlignedAlloc(AntFarm.sizeof);
+        auto mem = allocateAligned64(AntFarm.sizeof);
         if (mem is null)
         {
             unmapMagicBuffer(p, bytes);
@@ -1404,7 +1353,7 @@ struct AntFarm
         *f = AntFarm.init;
         if (immutable mutexError = f.producerMutex.initialize())
         {
-            afAlignedFree(mem);
+            freeAligned64(mem);
             unmapMagicBuffer(p, bytes);
             *err = FarmCreateError(FarmCreateFailure.mutex, mutexError,
                 "producer mutex initialization failed");
@@ -1430,34 +1379,24 @@ struct AntFarm
         f.exmax = g.exmax;
         f.smallThreshold = smallThreshold;
         f.farmId = atomicFetchAdd!(MemoryOrder.raw)(g_farmIssuance, 1UL) + 1;
-        if (maxBulk > 0)
+        // 64-aligned so slot 0's line cannot bleed into an unrelated heap chunk.
+        bool allocTickets(uint count, ref shared(ulong)* dst) nothrow @nogc @system
         {
-            // 64-aligned so slot 0's line cannot bleed into an unrelated
-            // heap chunk; zeroed because aligned_alloc does not zero.
-            f.prodHashBulk = cast(shared(ulong)*)
-                afAlignedAlloc(maxBulk * PROD_SLOT_STRIDE * 8);
-            if (f.prodHashBulk is null)
+            if (count == 0) return true;
+            immutable nbytes = count * PROD_SLOT_STRIDE * 8;
+            dst = cast(shared(ulong)*) allocateAligned64(nbytes);
+            if (dst is null)
             {
                 f.releaseStorage();
                 *err = FarmCreateError(FarmCreateFailure.allocation, 0,
                     "alloc producer tickets failed");
-                return null;
+                return false;
             }
-            memset(cast(void*) f.prodHashBulk, 0, maxBulk * PROD_SLOT_STRIDE * 8);
+            memset(cast(void*) dst, 0, nbytes);
+            return true;
         }
-        if (maxSmall > 0)
-        {
-            f.prodHashSmall = cast(shared(ulong)*)
-                afAlignedAlloc(maxSmall * PROD_SLOT_STRIDE * 8);
-            if (f.prodHashSmall is null)
-            {
-                f.releaseStorage();
-                *err = FarmCreateError(FarmCreateFailure.allocation, 0,
-                    "alloc producer tickets failed");
-                return null;
-            }
-            memset(cast(void*) f.prodHashSmall, 0, maxSmall * PROD_SLOT_STRIDE * 8);
-        }
+        if (!allocTickets(maxBulk, f.prodHashBulk) || !allocTickets(maxSmall, f.prodHashSmall))
+            return null;
 
         foreach (i; 0 .. KMAX)
             atomicStore!(MemoryOrder.raw)(f.stats[i].es, -1L);
@@ -1557,12 +1496,12 @@ struct AntFarm
     private void releaseStorage() nothrow @nogc @system
     {
         if (prodHashBulk !is null)
-            afAlignedFree(cast(void*) prodHashBulk);
+            freeAligned64(cast(void*) prodHashBulk);
         if (prodHashSmall !is null)
-            afAlignedFree(cast(void*) prodHashSmall);
+            freeAligned64(cast(void*) prodHashSmall);
         unmapMagicBuffer(cast(void*) buf, bufBytes);
         producerMutex.destroy();
-        afAlignedFree(cast(void*) &this);
+        freeAligned64(cast(void*) &this);
     }
 
     // ------------------------------------------------------------------
@@ -1623,18 +1562,26 @@ struct AntFarm
         return Token.init;
     }
 
+    private shared(ulong)* validateToken(string op, string invalidMsg)(ref Token tok)
+        nothrow @nogc @system
+    {
+        if (!tok.valid) fatal(invalidMsg);
+        if (tok.farmId != farmId) fatal(op ~ " token from another farm");
+        immutable cap = tok.tier == Tier.bulk ? maxBulk : maxSmall;
+        auto hashes = tok.tier == Tier.bulk ? prodHashBulk : prodHashSmall;
+        if (hashes is null || tok.slot >= cap)
+            fatal(op ~ (op == "write" ? " bad token slot" : " bad slot"));
+        if (atomicLoad!(MemoryOrder.raw)(*prodSlot(hashes, tok.slot)) != tok.hash)
+            fatal(op ~ " token mismatch");
+        return hashes;
+    }
+
     /// Spec 4d: a Token that does not match the live slot is fatal.
     void unregisterProducer(ref Token tok) nothrow @nogc @system
     {
         producerMutex.lock();
         scope (exit) producerMutex.unlock();
-        if (!tok.valid) fatal("unregister invalid token");
-        if (tok.farmId != farmId) fatal("unregister token from another farm");
-        immutable cap = tok.tier == Tier.bulk ? maxBulk : maxSmall;
-        auto hashes = tok.tier == Tier.bulk ? prodHashBulk : prodHashSmall;
-        if (hashes is null || tok.slot >= cap) fatal("unregister bad slot");
-        if (atomicLoad!(MemoryOrder.raw)(*prodSlot(hashes, tok.slot)) != tok.hash)
-            fatal("unregister token mismatch");
+        auto hashes = validateToken!("unregister", "unregister invalid token")(tok);
         atomicStore!(MemoryOrder.raw)(*prodSlot(hashes, tok.slot), 0UL);
         atomicStore!(MemoryOrder.raw)(*prodSlotQuota(hashes, tok.slot), 0UL);
         if (tok.tier == Tier.bulk)
@@ -1654,13 +1601,7 @@ struct AntFarm
     /// and its quota mirror does not exceed the farm's authoritative ledger.
     private void requireToken(ref Token tok) nothrow @nogc @system
     {
-        if (!tok.valid) fatal("write requires a producer token");
-        if (tok.farmId != farmId) fatal("write token from another farm");
-        immutable cap = tok.tier == Tier.bulk ? maxBulk : maxSmall;
-        auto hashes = tok.tier == Tier.bulk ? prodHashBulk : prodHashSmall;
-        if (hashes is null || tok.slot >= cap) fatal("write bad token slot");
-        if (atomicLoad!(MemoryOrder.raw)(*prodSlot(hashes, tok.slot)) != tok.hash)
-            fatal("write token mismatch");
+        auto hashes = validateToken!("write", "write requires a producer token")(tok);
         immutable ledger = atomicLoad!(MemoryOrder.raw)(*prodSlotQuota(hashes, tok.slot));
         if (tok.quotaLeft > ledger)
             fatal("write quota exceeds farm ledger (forged token)");
@@ -1724,6 +1665,23 @@ struct AntFarm
     /// Ignore that high half; an active root, or the previous epoch's Live
     /// not yet discharged, remains fatal. This runs before the reservation
     /// raises its own Live on the segment (spec 5c).
+    /// Best-effort concurrent segment diagnostic dump for fatal tripwires.
+    private void dumpSegments() nothrow @nogc @system
+    {
+        foreach (uint s; 0 .. K)
+        {
+            fprintf(stderr, "  ki=%u rt=%llx es=%lld seqt=%llu sd=%llu leaves=",
+                s, atomicLoad!(MemoryOrder.raw)(Rt[s][0]),
+                atomicLoad!(MemoryOrder.raw)(stats[s].es),
+                atomicLoad!(MemoryOrder.raw)(stats[s].seqt),
+                atomicLoad!(MemoryOrder.raw)(stats[s].sd));
+            foreach (uint l; 0 .. MAX_LEAVES)
+                fprintf(stderr, "%s%lld", (l == 0 ? "" : ",").ptr,
+                    atomicLoad!(MemoryOrder.raw)(Lt[s * MAX_LEAVES + l][0]));
+            fprintf(stderr, "\n");
+        }
+    }
+
     private void checkFreshWriteSegments(ulong wret, ulong wtprime)
         nothrow @nogc @system
     {
@@ -1742,19 +1700,7 @@ struct AntFarm
                 kind.ptr, wret, wtprime, wtprime - wret, e, ki, rt,
                 roots, live ? 1u : 0u, rt / SUB,
                 atomicLoad!(MemoryOrder.raw)(Wt), exmax, K);
-            // This is a best-effort concurrent snapshot, not an atomic one.
-            foreach (uint s; 0 .. K)
-            {
-                fprintf(stderr, "  ki=%u rt=%llx es=%lld seqt=%llu sd=%llu leaves=",
-                    s, atomicLoad!(MemoryOrder.raw)(Rt[s][0]),
-                    atomicLoad!(MemoryOrder.raw)(stats[s].es),
-                    atomicLoad!(MemoryOrder.raw)(stats[s].seqt),
-                    atomicLoad!(MemoryOrder.raw)(stats[s].sd));
-                foreach (uint l; 0 .. MAX_LEAVES)
-                    fprintf(stderr, "%s%lld", (l == 0 ? "" : ",").ptr,
-                        atomicLoad!(MemoryOrder.raw)(Lt[s * MAX_LEAVES + l][0]));
-                fprintf(stderr, "\n");
-            }
+            dumpSegments();
             if (roots != 0 && live)
                 fatal("allWriteCheck: fresh segment has live roots and is still Live");
             if (roots != 0)
@@ -1939,7 +1885,6 @@ struct AntFarm
                         ++n;
                         scan.popFront();
                     }
-                    if (n > maxTablePayloads) fatal("too many payloads in table");
                     psum = mulChecked(cast(ulong) n, rec,
                         "payload sum overflow");
                 }
@@ -2101,11 +2046,11 @@ struct AntFarm
 
         storeRaw(w[1], wtprime);                          // Tnext
         // Low 32 bits: Tlen; next bytes: kind and AvgCost; top 16 reserved.
-        storeRaw(w[2], cast(uint) n | (cast(ulong) tableKindOf(layout) << 32)
+        storeRaw(w[2], cast(uint) n | (cast(ulong) layout << 32)
             | (cast(ulong) avgCost << 40));
         storeRaw(w[3], sq);
         storeRaw(w[4], cast(ulong) cast(const(void)*) completion);
-        if (layout == TableLayout.uniform || layout == TableLayout.uniformFixed)
+        if (layout != TableLayout.compact)
             storeRaw(w[THEAD_LEN], cast(ulong) cast(void*) tcall); // Tcall
         if (layout == TableLayout.uniformFixed)
             storeRaw(w[THEAD_LEN + 1], tblen);           // Tblen
@@ -2113,58 +2058,38 @@ struct AntFarm
         storeRaw(w[progOff], 0);                          // Tprogress
         storeRawRange(w + tcountOff, 8 * sq);             // Tcount shards
 
-        // Emit both index sections and payload storage in one checkpointed
-        // traversal. Every ring word is written through raw atomic stores.
+        // Emit index entries and payload records in one checkpointed traversal.
+        // Every ring word goes through storeRaw; layout is hoisted out of the loop.
         ulong po = payOff;
-        size_t i = 0;
         auto emit = payloads.save;
-        if (layout == TableLayout.uniformFixed)
+        void emitRecords(TableLayout L)() nothrow @nogc @system
         {
-            // Spec 2g: bare bodies at payOff + i * Tblen, no Tindex.
-            while (i < n)
+            enum ulong rec = L == TableLayout.compact ? PCOMPACT_LEN : 0;
+            foreach (i; 0 .. n)
             {
                 auto pe = emit.front;
-                foreach (k; 0 .. pe.body.length)
-                    storeRaw(w[po + k], pe.body[k]);
-                po += pe.body.length;
-                ++i;
-                emit.popFront();
-            }
-        }
-        else if (layout == TableLayout.uniform)
-        {
-            // Spec 2g: bare bodies, Tindex holds each body's offset.
-            while (i < n)
-            {
-                auto pe = emit.front;
-                storeRaw(w[tindexOff + i], po);
-                foreach (k; 0 .. pe.body.length)
-                    storeRaw(w[po + k], pe.body[k]);
-                po += pe.body.length;
-                ++i;
-                emit.popFront();
-            }
-        }
-        else if (layout == TableLayout.compact)
-        {
-            // Spec 2f: a compact table stores [Call][Pbody] records.
-            while (i < n)
-            {
-                auto pe = emit.front;
-                static if (hasCommonPayloadCallback!R)
-                    auto hp = commonCall;
-                else
-                    auto hp = pe.call;
-
-                storeRaw(w[tindexOff + i], po);
+                static if (L != TableLayout.uniformFixed)
+                    storeRaw(w[tindexOff + i], po);
                 auto ph = w + po;
-                storeRaw(ph[0], cast(ulong) cast(void*) hp);
+                static if (L == TableLayout.compact)
+                {
+                    static if (hasCommonPayloadCallback!R)
+                        auto hp = commonCall;
+                    else
+                        auto hp = pe.call;
+                    storeRaw(ph[0], cast(ulong) cast(void*) hp);
+                }
                 foreach (k; 0 .. pe.body.length)
-                    storeRaw(ph[PCOMPACT_LEN + k], pe.body[k]);
-                po += PCOMPACT_LEN + pe.body.length;
-                ++i;
+                    storeRaw(ph[rec + k], pe.body[k]);
+                po += rec + pe.body.length;
                 emit.popFront();
             }
+        }
+        final switch (layout)
+        {
+        case TableLayout.uniformFixed: emitRecords!(TableLayout.uniformFixed)(); break;
+        case TableLayout.uniform:      emitRecords!(TableLayout.uniform)(); break;
+        case TableLayout.compact:      emitRecords!(TableLayout.compact)(); break;
         }
         // Compact and uniform readers derive the last Plen from this end point.
         assert(po == size - END_PAD);
@@ -2478,48 +2403,35 @@ struct ConsumerView
         if (ei != newestEi)
             moveRef(ki, ei);
 
-        immutable table = decodeTable(bp, idx);
-        immutable tnext = table.next;
-        immutable tlen = table.length;
-        immutable sq = table.shards;
-        immutable layout = table.layout;
-        immutable tindexOff = table.index;
-        immutable progOff = table.progress;
-        immutable tcountOff = table.counts;
+        immutable table = decodeTable(bp, nextSeq, idx);
 
         // Skipping an already-complete table preserves the carried sweeper role.
-        if (tlen > 0)
+        if (table.length > 0)
         {
-            immutable myShi = cast(uint)((cast(ulong) IDc + nextSeq) % sq);
+            immutable myShi = cast(uint)((cast(ulong) IDc + nextSeq) % table.shards);
             bool sweeper;
-            if (atomicLoad!(MemoryOrder.raw)(bp[progOff]) != tlen)
+            if (atomicLoad!(MemoryOrder.raw)(bp[table.progress]) != table.length)
             {
                 // Spec 7a: assigned-shard path. Completing a shard gains the
                 // sweeper role (7e).
-                sweeper = (processShard(bp, nextSeq, idx, tindexOff, tcountOff,
-                                        progOff, tlen, layout, sq, myShi, false, false) & 1) != 0;
+                sweeper = (processShard(bp, table, myShi, false, false) & 1) != 0;
                 // Spec 7e carried role: small tables concentrate on shard 0
                 // (7a); a carried sweeper sweeps them regardless of Shi.
-                if (!sweeper && sweeperNext && tlen < smallThresh(sq, bp, idx) && myShi != 0)
-                    sweeper = (processShard(bp, nextSeq, idx, tindexOff, tcountOff,
-                                            progOff, tlen, layout, sq, 0, true, false) & 1) != 0;
+                if (!sweeper && sweeperNext && table.length < table.smallThresh && myShi != 0)
+                    sweeper = (processShard(bp, table, 0, true, false) & 1) != 0;
                 if (sweeper)
                 {
-                    immutable nshards = tlen < smallThresh(sq, bp, idx) ? 1 : sq;
+                    immutable nshards = table.length < table.smallThresh ? 1 : table.shards;
                     bool adopted;
                     foreach (s; 0 .. nshards)
-                        if (s != myShi)
-                        {
-                            immutable r = processShard(bp, nextSeq, idx, tindexOff, tcountOff,
-                                                       progOff, tlen, layout, sq, s, true, !adopted);
-                            if (r & 2) adopted = true;
-                        }
+                        if (s != myShi && (processShard(bp, table, s, true, !adopted) & 2) != 0)
+                            adopted = true;
                 }
                 sweeperNext = sweeper;
             }
         }
 
-        nextSeq = tnext;
+        nextSeq = table.next;
         migrateToFrontier();
         if (++sdCheckCounter >= SD_CHECK_EVERY_N)
         {
@@ -2532,17 +2444,21 @@ struct ConsumerView
 private:
     struct TableView
     {
-        ulong next;
-        uint length, shards;
+        ulong seq, idx, next;
+        uint length, shards, chunk, smallThresh;
         TableLayout layout;
         ulong index, progress, counts;
     }
 
     // Caller has acquired this table's sentinel and holds its epoch pin.
-    static TableView decodeTable(shared(ulong)* bp, ulong idx) nothrow @nogc @system
+    // Decodes all header-derived geometry, chunk (from AvgCost) and small-table
+    // threshold (farm override or clamp(SqCs * Chunk, 16, 256)) in one read (spec 7a).
+    TableView decodeTable(shared(ulong)* bp, ulong seq, ulong idx) nothrow @nogc @system
     {
         pragma(inline, true);
         TableView table;
+        table.seq = seq;
+        table.idx = idx;
         table.next = loadRaw(bp[idx + 1]);
         immutable word = loadRaw(bp[idx + 2]);
         table.length = cast(uint) word;
@@ -2551,29 +2467,13 @@ private:
         table.index = idx + THEAD_LEN + extWordsOf(table.layout);
         table.progress = table.index + indexWordsOf(table.layout, table.length) + PROG_PAD;
         table.counts = table.progress + 8;
+        immutable ac = cast(ubyte)(word >> 40);
+        table.chunk = MAX_CHUNK >> (ac > MAX_AVG_COST ? MAX_AVG_COST : ac);
+        immutable autoThresh = table.shards * table.chunk;
+        table.smallThresh = F.smallThreshold != 0
+            ? F.smallThreshold
+            : (autoThresh < 16 ? 16 : (autoThresh > 256 ? 256 : autoThresh));
         return table;
-    }
-
-    /// Spec 7a: chunk for this table from its published AvgCost. Cheap
-    /// classes get big chunks (claim amortization), expensive classes get
-    /// small chunks (short visits, less leftover tail). Clamped so a
-    /// corrupted header can never produce a zero chunk. All consumers read
-    /// the same header word, so Tcount shiter arithmetic cannot disagree.
-    uint chunkOf(shared(ulong)* bp, ulong tseqIdx) nothrow @nogc @system
-    {
-        immutable ac = cast(ubyte)(atomicLoad!(MemoryOrder.raw)(bp[tseqIdx + 2]) >> 40);
-        return MAX_CHUNK >> (ac > MAX_AVG_COST ? MAX_AVG_COST : ac);
-    }
-
-    /// Spec 7a: small-table threshold for this table. A nonzero farm
-    /// field is the fixed override (default 64); 0 selects the auto rule
-    /// clamp(SqCs * Chunk, 16, 256), so a table shards iff it can give
-    /// every shard at least one full chunk.
-    uint smallThresh(uint sq, shared(ulong)* bp, ulong tseqIdx) nothrow @nogc @system
-    {
-        if (F.smallThreshold != 0) return F.smallThreshold;
-        immutable t = sq * chunkOf(bp, tseqIdx);
-        return t < 16 ? 16 : (t > 256 ? 256 : t);
     }
 
     /// Spec 6c: propagate a leaf's 0→1 edge to the root. Nothing else in the
@@ -2645,17 +2545,7 @@ private:
                 "held epoch range exceeds K  oldest=%llu newest=%llu ei=%llu nextSeq=%llu Wt=%llu K=%u\n",
                 oldestEi, newestEi, ei, nextSeq,
                 atomicLoad!(MemoryOrder.raw)(f.Wt), f.K);
-            foreach (uint ski; 0 .. f.K)
-            {
-                fprintf(stderr, "  ki=%u rt=%llx es=%lld seqt=%llu sd=%llu lt0=%lld lt1=%lld\n",
-                    ski,
-                    atomicLoad!(MemoryOrder.raw)(f.Rt[ski][0]),
-                    atomicLoad!(MemoryOrder.raw)(f.stats[ski].es),
-                    atomicLoad!(MemoryOrder.raw)(f.stats[ski].seqt),
-                    atomicLoad!(MemoryOrder.raw)(f.stats[ski].sd),
-                    atomicLoad!(MemoryOrder.raw)(f.Lt[ski * MAX_LEAVES + 0][0]),
-                    atomicLoad!(MemoryOrder.raw)(f.Lt[ski * MAX_LEAVES + 1][0]));
-            }
+            f.dumpSegments();
             fatal("held epoch range exceeds K");
         }
         foreach (e; newestEi + 1 .. ei + 1)
@@ -2744,7 +2634,6 @@ private:
     {
         if (oldestEi == newestEi) return;
         auto f = F;
-        auto bp = f.buf;
         immutable ki = cast(uint)(oldestEi & f.kMask);
         immutable boundary = (oldestEi + 1) << f.segShift;
         if (atomicLoad!(MemoryOrder.acq)(f.stats[ki].es) != cast(long) oldestEi)
@@ -2770,7 +2659,6 @@ private:
     void sweepCurrentPosition() nothrow @nogc @system
     {
         auto f = F;
-        auto bp = f.buf;
         immutable ki = posKi();
         if (atomicLoad!(MemoryOrder.acq)(f.stats[ki].es) != cast(long) newestEi)
             return;
@@ -2798,18 +2686,15 @@ private:
             immutable idx = seq & F.Lmask;
             if (atomicLoad!(MemoryOrder.acq)(bp[idx]) != sentinelOf(seq))
                 fatal("held segment's table was overwritten during rewalk");
-            immutable table = decodeTable(bp, idx);
+            immutable table = decodeTable(bp, seq, idx);
             // Raw skip checks are cursor hints, never application joins. Our
             // pin and monotonic Tprogress keep previously completed tables so.
             if (table.length > 0 && loadRaw(bp[table.progress]) != table.length)
             {
                 drained = false;
-                immutable nshards = table.length < smallThresh(table.shards, bp, idx)
-                    ? 1 : table.shards;
+                immutable nshards = table.length < table.smallThresh ? 1 : table.shards;
                 foreach (shard; 0 .. nshards)
-                    processShard(bp, seq, idx, table.index, table.counts,
-                        table.progress, table.length, table.layout, table.shards,
-                        shard, true, false);
+                    processShard(bp, table, shard, true, false);
             }
             seq = table.next;
             if (!trailing || drained) cursor = seq;
@@ -2847,16 +2732,16 @@ private:
     /// Spec 2f/2g: execute one claimed run. Indexed layouts derive lengths
     /// from adjacent offsets, ending at Tnext - Tseq - END_PAD. Index-free
     /// bodies use Tblen. The claim gives every payload exactly one visitor.
-    void runCompact(TableLayout layout)(shared(ulong)* bp, ulong tseq, ulong tseqIdx,
-                    ulong tindexOff, ulong payOff, uint tlen, uint runstart,
-                    uint runlen) nothrow @nogc @system
+    void runCompact(TableLayout layout)(shared(ulong)* bp, in TableView table,
+                    uint runstart, uint runlen) nothrow @nogc @system
     {
         pragma(inline, true);
         auto callbackScope = FarmCallbackScope(true);
         static if (layout == TableLayout.uniformFixed)
         {
-            immutable fn = cast(Callback) loadRaw(bp[tseqIdx + THEAD_LEN]);
-            immutable blen = loadRaw(bp[tseqIdx + THEAD_LEN + 1]);
+            immutable fn = cast(Callback) loadRaw(bp[table.idx + THEAD_LEN]);
+            immutable blen = loadRaw(bp[table.idx + THEAD_LEN + 1]);
+            immutable payOff = table.counts + 8UL * table.shards;
             auto p = cast(const(ulong)*)(bp + payOff + runstart * blen);
             foreach (j; 0 .. runlen)
             {
@@ -2868,16 +2753,16 @@ private:
         {
             enum ulong recLen = layout == TableLayout.compact ? PCOMPACT_LEN : 0;
             static if (layout == TableLayout.uniform)
-                immutable fn = cast(Callback) loadRaw(bp[tseqIdx + THEAD_LEN]);
+                immutable fn = cast(Callback) loadRaw(bp[table.idx + THEAD_LEN]);
             immutable runend = runstart + runlen;
-            immutable endOff = runend < tlen
-                ? loadRaw(bp[tindexOff + runend])
-                : loadRaw(bp[tseqIdx + 1]) - tseq - END_PAD;
-            ulong poff = loadRaw(bp[tindexOff + runstart]);
+            immutable endOff = runend < table.length
+                ? loadRaw(bp[table.index + runend])
+                : table.next - table.seq - END_PAD;
+            ulong poff = loadRaw(bp[table.index + runstart]);
             foreach (j; runstart + 1 .. runend + 1)
             {
-                immutable next = j < runend ? loadRaw(bp[tindexOff + j]) : endOff;
-                immutable absIdx = tseqIdx + poff;
+                immutable next = j < runend ? loadRaw(bp[table.index + j]) : endOff;
+                immutable absIdx = table.idx + poff;
                 immutable blen = next - poff - recLen;
                 static if (layout == TableLayout.compact)
                     immutable fn = cast(Callback) loadRaw(bp[absIdx]);
@@ -2898,39 +2783,30 @@ private:
     /// the table thereby completed, and gains the sweeper role. Bit 1 set
     /// when, sweeping a foreign shard, it found the shard starved
     /// (Z <= 1) and adopted it (only when allowAdopt).
-    uint processShard(shared(ulong)* bp, ulong tseq, ulong tseqIdx, ulong tindexOff,
-                      ulong tcountOff, ulong progOff, uint tlen, TableLayout layout, uint sq,
+    uint processShard(shared(ulong)* bp, in TableView table,
                       uint shi, bool checkFirst, bool allowAdopt) nothrow @nogc @system
     {
-        // Spec 7a: threshold and chunk come from the table's own
-        // header (farm override or auto rule; AvgCost), so every consumer
-        // agrees on sharding and shiter for this table.
-        immutable thresh = smallThresh(sq, bp, tseqIdx);
-        uint shstart, shlen, shbase;
+        uint shstart, shlen;
         // Spec 7a: small tables are claimed wholesale by shard 0 only.
-        if (tlen < thresh)
+        if (table.length < table.smallThresh)
         {
             if (shi != 0) return 0;
             shstart = 0;
-            shlen = tlen;
-            shbase = tlen;
+            shlen = table.length;
         }
         else
         {
-            // Spec 7a.
-            shbase = tlen / sq;
-            immutable shrm = tlen % sq;
+            immutable shbase = table.length / table.shards;
+            immutable shrm = table.length % table.shards;
             shlen = shi < shrm ? shbase + 1 : shbase;
             shstart = shi * shbase + (shi < shrm ? shi : shrm);
         }
         if (shlen == 0)
             return 0;
-        // Spec 7a. The table's published AvgCost determines chunk size.
-        immutable chunk = chunkOf(bp, tseqIdx);
-        immutable shiter = (shlen + chunk - 1) / chunk;
+        immutable shiter = (shlen + table.chunk - 1) / table.chunk;
         uint ownClaims = 0;
         bool firstClaimant = false;
-        auto shc = &bp[tcountOff + shi * 8];
+        auto shc = &bp[table.counts + shi * 8];
         if (checkFirst)
         {
             immutable claims = cast(uint)(atomicLoad!(MemoryOrder.raw)(*shc) >> 32);
@@ -2939,9 +2815,9 @@ private:
                 // Shard already exhausted; a starved one (Z <= 1: at most
                 // one prior exhausted-visitor) may be adopted. Small tables
                 // are excluded: their lone shard always reads starved.
-                if (allowAdopt && tlen >= thresh && claims - shiter <= 1)
+                if (allowAdopt && table.length >= table.smallThresh && claims - shiter <= 1)
                 {
-                    adopt(shi, sq, tseq);
+                    adopt(shi, table.shards, table.seq);
                     return 2;
                 }
                 return 0;
@@ -2957,10 +2833,10 @@ private:
             {
                 immutable z = x - shiter;
                 if (!checkFirst)
-                    feedback(z, sq); // spec 7d: Z = X - Shiter
-                else if (allowAdopt && tlen >= thresh && z <= 1)
+                    feedback(z, table.shards); // spec 7d: Z = X - Shiter
+                else if (allowAdopt && table.length >= table.smallThresh && z <= 1)
                 {
-                    adopt(shi, sq, tseq);
+                    adopt(shi, table.shards, table.seq);
                     return 2;
                 }
                 return 0;
@@ -2969,25 +2845,21 @@ private:
             ++ownClaims;
             if (x == 0)
                 firstClaimant = true;
-            immutable runstart = shstart + x * chunk;
-            immutable runlen = chunk < shlen - x * chunk ? chunk : shlen - x * chunk;
+            immutable runstart = shstart + x * table.chunk;
+            immutable runlen = table.chunk < shlen - x * table.chunk
+                ? table.chunk : shlen - x * table.chunk;
             // One layout branch per claimed run, not per payload.
-            if (layout == TableLayout.uniformFixed)
-                runCompact!(TableLayout.uniformFixed)(bp, tseq, tseqIdx, tindexOff,
-                    tcountOff + 8UL * sq, tlen, runstart, runlen);
-            else if (layout == TableLayout.uniform)
-                runCompact!(TableLayout.uniform)(bp, tseq, tseqIdx, tindexOff, 0,
-                    tlen, runstart, runlen);
-            else if (layout == TableLayout.compact)
-                runCompact!(TableLayout.compact)(bp, tseq, tseqIdx, tindexOff, 0,
-                    tlen, runstart, runlen);
+            final switch (table.layout)
+            {
+            case TableLayout.uniformFixed: runCompact!(TableLayout.uniformFixed)(bp, table, runstart, runlen); break;
+            case TableLayout.uniform:      runCompact!(TableLayout.uniform)(bp, table, runstart, runlen); break;
+            case TableLayout.compact:      runCompact!(TableLayout.compact)(bp, table, runstart, runlen); break;
+            }
             // Spec 7a-e: the consumer adding the final completion sum for
             // the shard increments Tprogress by the shard length, whichever
             // consumer (owner, sweeper, or re-walker) that happens to be.
             // Join every chunk's run callback writes before the final
-            // chunk forwards this shard's completion into Tprogress. A relaxed
-            // completion sum would join only the shard finisher's writes.
-            // Every payload callback contributes through its claimed run.
+            // chunk forwards this shard's completion into Tprogress.
             immutable y = atomicFetchAdd!(MemoryOrder.acq_rel)(*shc, cast(ulong) runlen);
             if ((y & 0xFFFF_FFFFUL) > 0xFFFF_FFFFUL - runlen) fatal("Tcount comps wrap");
             if ((y & 0xFFFF_FFFFUL) == shlen - runlen)
@@ -2997,20 +2869,15 @@ private:
                 // the release chain before notifying an aggregate table
                 // observer.
                 immutable tp = atomicFetchAdd!(MemoryOrder.acq_rel)(
-                    bp[progOff], cast(ulong) shlen);
-                if (tp + shlen == tlen)
+                    bp[table.progress], cast(ulong) shlen);
+                if (tp + shlen == table.length)
                 {
                     // Spec 8: the finisher accounts Tsize into the starting
                     // segment's Sd. We still hold that segment (it was
                     // unconfirmed until now), so no producer is re-zeroing.
-                    // The next lap's Sd reset is ordered after this add by
-                    // our later pin drop -> zero-Rt sweep -> acq_rel Wt
-                    // reservation chain (spec 9).
-                    immutable tsize = atomicLoad!(MemoryOrder.raw)(bp[tseqIdx + 1]) - tseq;
-                    immutable tki = cast(uint)((tseq >> F.segShift) & F.kMask);
-                    atomicFetchAdd!(MemoryOrder.raw)(F.stats[tki].sd, tsize);
-                    immutable hookWord = atomicLoad!(MemoryOrder.raw)(
-                        bp[tseqIdx + 4]);
+                    immutable tki = cast(uint)((table.seq >> F.segShift) & F.kMask);
+                    atomicFetchAdd!(MemoryOrder.raw)(F.stats[tki].sd, table.next - table.seq);
+                    immutable hookWord = loadRaw(bp[table.idx + 4]);
                     if (hookWord != 0)
                     {
                         auto hook = cast(const(TableCompletionHook)*) cast(const(void)*)
@@ -3035,12 +2902,9 @@ private:
             if (!checkFirst && firstClaimant)
             {
                 immutable claimsNow = atomicLoad!(MemoryOrder.raw)(*shc) >> 32;
-                if (claimsNow > ownClaims)
-                {
-                    immutable tnext = atomicLoad!(MemoryOrder.raw)(bp[tseqIdx + 1]);
-                    if (atomicLoad!(MemoryOrder.acq)(bp[tnext & F.Lmask]) == sentinelOf(tnext))
-                        return 0;
-                }
+                if (claimsNow > ownClaims &&
+                    atomicLoad!(MemoryOrder.acq)(bp[table.next & F.Lmask]) == sentinelOf(table.next))
+                    return 0;
             }
         }
     }

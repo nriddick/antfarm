@@ -85,33 +85,25 @@ private struct NoActiveNode
     }
 }
 
-private Node* callRun(Node* p) nothrow @nogc
+private Node* callNode(bool isJoin)(Node* p) nothrow @nogc
 {
     auto n = cast(af_node*) p;
+    static if (isJoin)
+        if (n.join is null) fatal("C forkjoin: parent requires join callback");
     auto outer = activeNode;
     const outerJoin = activeJoin, outerTransferred = transferred;
-    activeNode = n; activeJoin = false; transferred = false;
+    activeNode = n; activeJoin = isJoin; transferred = false;
     scope(exit) { activeNode = outer; activeJoin = outerJoin; transferred = outerTransferred; }
     runtimeEnterCallback();
     scope(exit) runtimeLeaveCallback();
-    return checkedReturn(cast(Node*) n.run(n), false);
-}
-private Node* callJoin(Node* p) nothrow @nogc
-{
-    auto n = cast(af_node*) p;
-    if (n.join is null) fatal("C forkjoin: parent requires join callback");
-    auto outer = activeNode;
-    const outerJoin = activeJoin, outerTransferred = transferred;
-    activeNode = n; activeJoin = true; transferred = false;
-    scope(exit) { activeNode = outer; activeJoin = outerJoin; transferred = outerTransferred; }
-    runtimeEnterCallback();
-    scope(exit) runtimeLeaveCallback();
-    return checkedReturn(cast(Node*) n.join(n), true);
+    static if (isJoin) auto res = n.join(n);
+    else auto res = n.run(n);
+    return checkedReturn(cast(Node*) res, isJoin);
 }
 private void requireNode(af_node* n) nothrow @nogc
 {
     if (n is null || cast(size_t)n % af_node.alignof || n.run is null ||
-        (cast(Node*) n).run != &callRun)
+        (cast(Node*) n).run != &callNode!false)
         fatal("C forkjoin: node must be initialized with af_node_init");
 }
 private uint running(af_dispatcher* d) nothrow @nogc
@@ -175,9 +167,8 @@ extern(C) uint af_dispatcher_start(const(af_dispatcher_options)* supplied,
         o.avg_cost > 7 || o.deque_capacity == 0 || o.deque_capacity > (1u << 30) ||
         count > maxParticipants || (cpus is null && count) || (cpus !is null && count == 0))
         return setError(AF_INVALID, "invalid dispatcher options or processor span");
-    auto d = cast(af_dispatcher*) malloc(af_dispatcher.sizeof);
+    auto d = allocate!af_dispatcher();
     if (d is null) return setError(AF_ALLOCATION_FAILED, "dispatcher handle allocation failed");
-    *d = af_dispatcher.init;
     GC.addRange(d, af_dispatcher.sizeof);
     try
     {
@@ -254,8 +245,8 @@ extern(C) void af_node_init(af_node* n, NodeCallback run, NodeCallback join, voi
     if (n is null || run is null || cast(size_t)n % af_node.alignof) fatal("C forkjoin: invalid node initializer");
     *n = af_node.init;
     n.run = run; n.join = join; n.context = context;
-    (cast(Node*)n).run = &callRun;
-    (cast(Node*)n).join = &callJoin;
+    (cast(Node*)n).run = &callNode!false;
+    (cast(Node*)n).join = &callNode!true;
 }
 extern(C) af_node* af_fork(af_node* parent, af_node** children, size_t count) nothrow @nogc
 {
@@ -293,10 +284,8 @@ extern(C) uint af_root_completion_create(af_root_completion** output) nothrow @n
     if (output is null) return setError(AF_INVALID, "null completion output");
     *output = null;
     if (auto s = runtimeAttached()) return s;
-    auto c = cast(af_root_completion*) malloc(af_root_completion.sizeof);
+    auto c = allocate!af_root_completion();
     if (c is null) return setError(AF_ALLOCATION_FAILED, "completion allocation failed");
-    static immutable initial = af_root_completion.init;
-    memcpy(c, &initial, af_root_completion.sizeof);
     runtimeRetain(); *output = c;
     return setError(AF_OK);
 }

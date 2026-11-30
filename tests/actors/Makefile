@@ -3,10 +3,8 @@ ROOT := ../..
 DFLAGS ?= -g -O1
 DC ?= ldc2
 TSAN_OPTIONS ?= history_size=7 halt_on_error=1
-SOURCES := actors_torture.d $(ROOT)/antfarm/package.d $(ROOT)/antfarm/allocation.d \
-	$(ROOT)/antfarm/templates.d $(ROOT)/antfarm/actors/package.d \
-	$(ROOT)/antfarm/actors/actor.d $(ROOT)/antfarm/actors/wave.d $(ROOT)/antfarm/actors/private_actor.d \
-	$(ROOT)/antfarm/actors/mimalloc.d
+DEPS := $(wildcard *.d) $(wildcard $(ROOT)/antfarm/*.d) $(wildcard $(ROOT)/antfarm/actors/*.d)
+INCLUDES := -I$(ROOT) -I.
 LDC_VERSIONS := -d-version=AntfarmActorTestHooks -d-version=AntfarmMimallocV3 \
 	-d-version=AntfarmMimallocStub
 DMD_VERSIONS := -version=AntfarmActorTestHooks -version=AntfarmMimallocV3 \
@@ -34,8 +32,8 @@ MIMALLOC_SYSTEM_LIBS ?= -L-lpthread -L-lrt -L-latomic
 
 all: actors_torture
 
-actors_torture: $(SOURCES)
-	$(DC) $(DFLAGS) $(LDC_VERSIONS) $(SOURCES) -of=$@
+actors_torture: $(DEPS)
+	$(DC) $(DFLAGS) -i $(LDC_VERSIONS) $(INCLUDES) actors_torture.d -of=$@ -od=.obj-$@
 
 run: actors_torture
 	./actors_torture
@@ -45,8 +43,8 @@ run: actors_torture
 # stderr, including each fatal site's exact message substring. The table in
 # README.md lists covered sites and internal invariants without public probes;
 # rows for version(assert)-only diagnostics print SKIP under -release.
-actors_torture_release: $(SOURCES)
-	$(DC) $(DFLAGS) -release $(LDC_VERSIONS) $(SOURCES) -of=$@
+actors_torture_release: $(DEPS)
+	$(DC) $(DFLAGS) -release -i $(LDC_VERSIONS) $(INCLUDES) actors_torture.d -of=$@ -od=.obj-$@
 
 death: run-death run-death-dmd
 
@@ -55,17 +53,17 @@ run-death: actors_torture actors_torture_release
 	./actors_torture_release death
 
 run-death-dmd:
-	dmd -g -checkaction=context $(DMD_VERSIONS) $(SOURCES) -of=actors_torture_dmd
-	dmd -g -release $(DMD_VERSIONS) $(SOURCES) -of=actors_torture_dmd_release
+	dmd -g -checkaction=context -i $(DMD_VERSIONS) $(INCLUDES) actors_torture.d -of=actors_torture_dmd -od=.obj-dmd
+	dmd -g -release -i $(DMD_VERSIONS) $(INCLUDES) actors_torture.d -of=actors_torture_dmd_release -od=.obj-dmd-rel
 	./actors_torture_dmd death
 	./actors_torture_dmd_release death
 
 run-tsan:
-	$(DC) -g -O1 -fsanitize=thread -d-version=TSan $(LDC_VERSIONS) $(SOURCES) -of=actors_torture_tsan
+	$(DC) -g -O1 -fsanitize=thread -i -d-version=TSan $(LDC_VERSIONS) $(INCLUDES) actors_torture.d -of=actors_torture_tsan -od=.obj-tsan
 	TSAN_OPTIONS='$(TSAN_OPTIONS)' ./actors_torture_tsan
 
 run-dmd:
-	dmd -g -checkaction=context $(DMD_VERSIONS) $(SOURCES) -of=actors_torture_dmd
+	dmd -g -checkaction=context -i $(DMD_VERSIONS) $(INCLUDES) actors_torture.d -of=actors_torture_dmd -od=.obj-dmd
 	./actors_torture_dmd
 
 $(MIMALLOC_LIBRARY): $(MIMALLOC_SOURCE)/CMakeLists.txt
@@ -97,34 +95,34 @@ $(MIMALLOC_SECURE_LIBRARY): $(MIMALLOC_SOURCE)/CMakeLists.txt $(MIMALLOC_LIBRARY
 	python3 $(ROOT)/scripts/build-mimalloc-secure.py --source $(MIMALLOC_SOURCE) \
 		--build-dir $(MIMALLOC_SECURE_BUILD) --fast-archive $(MIMALLOC_LIBRARY)
 
-actors_torture_mimalloc: $(SOURCES) $(MIMALLOC_LIBRARY)
-	$(DC) $(DFLAGS) $(LDC_REAL_VERSIONS) $(SOURCES) \
-		$(MIMALLOC_LIBRARY) $(MIMALLOC_SYSTEM_LIBS) -of=$@
+actors_torture_mimalloc: $(DEPS) $(MIMALLOC_LIBRARY)
+	$(DC) $(DFLAGS) -i $(LDC_REAL_VERSIONS) $(INCLUDES) actors_torture.d \
+		$(MIMALLOC_LIBRARY) $(MIMALLOC_SYSTEM_LIBS) -of=$@ -od=.obj-$@
 
 run-mimalloc: actors_torture_mimalloc
 	./actors_torture_mimalloc
 
-run-mimalloc-dmd: $(SOURCES) $(MIMALLOC_LIBRARY)
-	dmd -g -checkaction=context $(DMD_REAL_VERSIONS) $(SOURCES) \
+run-mimalloc-dmd: $(DEPS) $(MIMALLOC_LIBRARY)
+	dmd -g -checkaction=context -i $(DMD_REAL_VERSIONS) $(INCLUDES) actors_torture.d \
 		$(MIMALLOC_LIBRARY) $(MIMALLOC_SYSTEM_LIBS) \
-		-of=actors_torture_mimalloc_dmd
+		-of=actors_torture_mimalloc_dmd -od=.obj-mimalloc-dmd
 	./actors_torture_mimalloc_dmd
 
-run-mimalloc-debug: $(SOURCES) $(MIMALLOC_DEBUG_LIBRARY)
-	$(DC) -g -O0 $(LDC_REAL_VERSIONS) $(SOURCES) \
+run-mimalloc-debug: $(DEPS) $(MIMALLOC_DEBUG_LIBRARY)
+	$(DC) -g -O0 -i $(LDC_REAL_VERSIONS) $(INCLUDES) actors_torture.d \
 		$(MIMALLOC_DEBUG_LIBRARY) $(MIMALLOC_SYSTEM_LIBS) \
-		-of=actors_torture_mimalloc_debug
+		-of=actors_torture_mimalloc_debug -od=.obj-mimalloc-dbg
 	./actors_torture_mimalloc_debug
 
-run-mimalloc-tsan: $(SOURCES) $(MIMALLOC_TSAN_LIBRARY)
-	$(DC) -g -O1 -fsanitize=thread -d-version=TSan \
-		$(LDC_REAL_VERSIONS) $(SOURCES) $(MIMALLOC_TSAN_LIBRARY) \
-		$(MIMALLOC_SYSTEM_LIBS) -of=actors_torture_mimalloc_tsan
+run-mimalloc-tsan: $(DEPS) $(MIMALLOC_TSAN_LIBRARY)
+	$(DC) -g -O1 -fsanitize=thread -i -d-version=TSan \
+		$(LDC_REAL_VERSIONS) $(INCLUDES) actors_torture.d $(MIMALLOC_TSAN_LIBRARY) \
+		$(MIMALLOC_SYSTEM_LIBS) -of=actors_torture_mimalloc_tsan -od=.obj-mimalloc-tsan
 	TSAN_OPTIONS='$(TSAN_OPTIONS)' ./actors_torture_mimalloc_tsan
 
 clean:
-	rm -f actors_torture actors_torture_release actors_torture_tsan \
+	rm -rf actors_torture actors_torture_release actors_torture_tsan \
 		actors_torture_dmd actors_torture_dmd_release \
 		actors_torture_mimalloc actors_torture_mimalloc_dmd \
-		actors_torture_mimalloc_debug actors_torture_mimalloc_tsan *.o
+		actors_torture_mimalloc_debug actors_torture_mimalloc_tsan *.o .obj-*
 	rm -rf .build

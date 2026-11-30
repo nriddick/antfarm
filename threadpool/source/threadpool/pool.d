@@ -1,7 +1,6 @@
 module threadpool.pool;
 
 import core.atomic;
-import core.lifetime : move;
 import core.thread;
 import core.time : Duration, MonoTime, msecs;
 import std.conv : to;
@@ -73,7 +72,7 @@ __gshared CacheAwarePool gLivePool;
 /// Non-owning filter over workers. Valid only while the issuing `Director` lives.
 struct Selection
 {
-    private CacheAwarePool pool;
+    package(threadpool) CacheAwarePool pool;
     private bool filterLlc;
     private ushort llcIndex;
     private bool filterLabel;
@@ -145,6 +144,17 @@ struct Selection
         size_t n;
         forEachSelected!((size_t i, ref WorkerRec r) { n++; })(this);
         return n;
+    }
+
+    /// OS thread IDs (`gettid` on Linux, `GetCurrentThreadId` on Windows) of
+    /// the selected workers, in worker order. Valid only while the pool is
+    /// running: stop targeting them before `stopWorkers()`/`shutdown()`.
+    ulong[] osThreadIds()
+    {
+        enforceOwner();
+        ulong[] ids;
+        forEachSelected!((size_t i, ref WorkerRec r) { ids ~= r.osThreadId; })(this);
+        return ids;
     }
 
     void spin(uint iters = 0)
@@ -291,7 +301,7 @@ private:
         enforce(pool !is null && pool.directorHeld, "threadpool: director selection is dead");
     }
 
-    bool matches(ref const WorkerRec r) const
+    package(threadpool) bool matches(ref const WorkerRec r) const
     {
         if (filterLlc && r.llcIndex != llcIndex) return false;
         if (filterLabel && r.label != wantLabel) return false;
@@ -302,12 +312,6 @@ private:
     static void bump(ref WorkerRec r) @nogc nothrow
     {
         atomicFetchAdd(r.epoch, 1);
-    }
-
-    static long durationToTicks(Duration d) @nogc nothrow
-    {
-        // Duration counts hnsecs; total!"nsecs" would itself wrap past ~29 years.
-        return scaleClock(d.total!"hnsecs", 10_000_000L, MonoTime.ticksPerSecond);
     }
 
 }
@@ -390,10 +394,10 @@ struct Director
 
 final class CacheAwarePool
 {
-    private PoolOptions options;
+    package(threadpool) PoolOptions options;
     private Thread[] threads;
     private const(TopologySnapshot)* snap;
-    private bool directorHeld;
+    package(threadpool) bool directorHeld;
     private Throwable[] failures;
     private PoolResolution lastResolution;
 
@@ -475,6 +479,7 @@ final class CacheAwarePool
             gWorkers = new WorkerRec[](count);
             gTiming = new WorkerTiming[](count);
             gPinOutcome = new PinOutcome[](count);
+            gOsThreadId = new ulong[](count);
             createWaitSlots(cast(uint) count);
             gArmedBits = new shared(ulong)[(count + 63) / 64];
             resetWorkerHandshake();
@@ -529,7 +534,7 @@ final class CacheAwarePool
                         gInjectStartError = false;
                         throw new Error("threadpool: injected start Error");
                     }
-                lastResolution = res.withStart(gPinOutcome);
+                lastResolution = res.withStart(gPinOutcome, gOsThreadId);
                 if (atomicLoad(gPinOk) != cast(int) threads.length)
                     throw new Exception("threadpool: failed to place worker(s) "
                         ~ lastResolution.placeFailures() ~ "; " ~ lastResolution.summary());
@@ -711,6 +716,8 @@ private:
             gArmedBits = null;
             gWorkers = null;
             gTiming = null;
+            gPinOutcome = null;
+            gOsThreadId = null;
             gWorkerBody = null;
             gWorkerStop = null;
             if (gManagedWorkerHooks.poolStopped !is null)
@@ -734,414 +741,4 @@ private:
     }
 }
 
-version (unittest)
-private PoolResolution resolveTest(ref const TopologySnapshot snap, PoolOptions opt)
-{
-    return resolvePool(snap, opt);
-}
-
-unittest
-{
-    TopologySnapshot snap;
-    snap.classCount = 1;
-    snap.maxEfficiencyClass = 0;
-    LogicalProcessor a, b, c;
-    a.group = 0; a.lpIndex = 0;
-    b.group = 1; b.lpIndex = 0;
-    c.group = 1; c.lpIndex = 1;
-    snap.processors = [a, b, c];
-
-    PoolOptions all;
-    auto got = resolveTest(snap, all);
-    assert(got.processorsIn(0) == [ProcessorId(0, 0), ProcessorId(1, 0), ProcessorId(1, 1)]);
-    assert(got.workerCount == 2, "three CPUs: one is left unstaffed");
-
-    PoolOptions byId;
-    byId.processors = [ProcessorId(1, 0)];
-    got = resolveTest(snap, byId);
-    assert(got.processorsIn(0) == [ProcessorId(1, 0)] && got.workerCount == 1);
-    assert(got[ProcessorId(0, 0)].reasons == Reject.notRequested);
-    assert(got[ProcessorId(1, 1)].reasons == Reject.notRequested);
-    assert(got.requests.length == 1 && got.requests[0].accepted);
-
-    // An explicit count is taken exactly, and may staff every CPU.
-    PoolOptions exact;
-    exact.workers = 3;
-    got = resolveTest(snap, exact);
-    assert(got.workerCount == 3 && got.sets[0].unstaffed == 0);
-    exact.workers = 1;
-    got = resolveTest(snap, exact);
-    assert(got.workerCount == 1 && got.processorsIn(0).length == 3, "fewer workers, the same set");
-    // More than the accepted CPUs: the preview shows what fits, start refuses.
-    exact.workers = 4;
-    got = resolveTest(snap, exact);
-    assert(got.workerCount == 3);
-}
-
-unittest
-{
-    TopologySnapshot snap;
-    snap.classCount = 1;
-    LogicalProcessor live, parked, offline;
-    live.lpIndex = 0;
-    parked.lpIndex = 1;
-    parked.parkedAtDiscovery = true;
-    offline.lpIndex = 2;
-    offline.offlineAtDiscovery = true;
-    snap.processors = [live, parked, offline];
-
-    PoolOptions opt;
-    auto got = resolveTest(snap, opt);
-    assert(got.processorsIn(0) == [ProcessorId(0, 0), ProcessorId(0, 1)] && got.workerCount == 2,
-        "parking is informational; offline is skipped");
-    assert(got[ProcessorId(0, 1)].osParked && got[ProcessorId(0, 1)].accepted);
-    assert(got[ProcessorId(0, 2)].reasons == Reject.offline);
-}
-
-unittest
-{
-    TopologySnapshot snap;
-    snap.classCount = 1;
-    LogicalProcessor allowed, excluded;
-    allowed.lpIndex = 0;
-    excluded.lpIndex = 1;
-    excluded.affinityExcluded = true;
-    snap.processors = [allowed, excluded];
-
-    PoolOptions opt;
-    auto res = resolveTest(snap, opt);
-    assert(res.processorsIn(0) == [ProcessorId(0, 0)] && res.workerCount == 1);
-    assert(res[ProcessorId(0, 1)].reasons == Reject.osExcluded);
-    opt.processors = [ProcessorId(0, 1)];
-    res = resolveTest(snap, opt);
-    assert(res.workers.length == 0 && res.sets.length == 0);
-    assert(res[ProcessorId(0, 0)].reasons == Reject.notRequested);
-    assert(res[ProcessorId(0, 1)].reasons == Reject.osExcluded,
-        "an explicitly listed CPU outside the OS scope stays excluded");
-    opt.processors = [ProcessorId(0, 0), ProcessorId(0, 1)];
-    res = resolveTest(snap, opt);
-    assert(res.processorsIn(0) == [ProcessorId(0, 0)] && res.workerCount == 1);
-    assert(res.requests[0].accepted && res.requests[1].known && !res.requests[1].accepted);
-}
-
-shared int gDirTicks;
-version (unittest) __gshared bool gInjectStartError;
-
-unittest
-{
-    // An Error after workers are spawned still stops and joins them; the
-    // pool is not left started and a new pool can start.
-    PoolOptions opt;
-    opt.processors = [ProcessorId(0, 0)];
-    auto pool = new CacheAwarePool(opt);
-    gInjectStartError = true;
-    // Disarm even if start fails before the injection point.
-    scope (exit) gInjectStartError = false;
-    bool caught;
-    try
-        pool.start();
-    catch (Error e)
-        caught = e.msg == "threadpool: injected start Error";
-    assert(caught);
-    assert(atomicLoad(gRunning) == 0 && gLivePool is null && !pool.stopRequested);
-    auto again = new CacheAwarePool(opt);
-    again.start();
-    again.shutdown();
-}
-
-extern (D) bool directorTestBody(WorkerSelf*) @nogc nothrow
-{
-    atomicFetchAdd(gDirTicks, 1);
-    return false;
-}
-
-unittest
-{
-    atomicStore(gDirTicks, 0);
-    PoolOptions opt;
-    opt.workerBody = &directorTestBody;
-    opt.processors = [ProcessorId(0, 0)];
-    auto pool = new CacheAwarePool(opt);
-    assert(pool.resolution is null);
-    auto preview = pool.resolve();
-    pool.start();
-    scope (exit) pool.shutdown();
-    assert(pool.workerCount >= 1);
-    assert(pool.resolution.started);
-    assert(pool.resolution.sameSelection(preview));
-    assert(pool.resolution.workers[0].start == StartState.placed);
-
-    auto d = pool.director();
-    // The single-owner handle is move-only: a copy (explicit, by-value
-    // parameter, or through a range algorithm) must not compile; an
-    // explicit move transfers and empties the source.
-    static assert(!__traits(compiles, { auto copy = d; }));
-    static assert(!__traits(compiles,
-    {
-        void takesByValue(Director taken) {}
-        takesByValue(d);
-    }));
-    static assert(__traits(compiles, { auto moved = move(d); }));
-    d.spin(8);
-    bool second;
-    try
-        cast(void) pool.director();
-    catch (Exception)
-        second = true;
-    assert(second, "second director() must fail while one is held");
-
-    auto d2 = move(d);
-    d2.wait();
-    bool dead;
-    try
-        d.spin();
-    catch (Exception)
-        dead = true;
-    assert(dead, "moved-from director must not apply policy");
-
-    d2.all.label("drain");
-    d2.all.number(3);
-    assert(d2.labeled("drain").count == 1 && d2.numbered(4).count == 0);
-    assert(d2.take(0).count == 0 && d2.skip(1).count == 0 && d2.skip(0).take(5).count == 1);
-    d2.labeled("drain").spin(4);
-    d2.numbered(3).wait();
-    d2.llc(0).signal();
-    pool.wakeAll();
-
-    foreach (_; 0 .. 200)
-    {
-        if (atomicLoad(gDirTicks) > 0)
-            break;
-        Thread.sleep(msecs(5));
-    }
-    assert(atomicLoad(gDirTicks) > 0, "worker body never ran");
-}
-
-shared int gLlcWakeTicks;
-shared int gLlcWakeGroup = -1;
-
-extern (D) bool llcWakeTestBody(WorkerSelf* w) @nogc nothrow
-{
-    atomicStore(gLlcWakeGroup, cast(int) w.llcIndex);
-    atomicFetchAdd(gLlcWakeTicks, 1);
-    return false;
-}
-
-unittest
-{
-    atomicStore(gLlcWakeTicks, 0);
-    PoolOptions opt;
-    opt.workerBody = &llcWakeTestBody;
-    opt.processors = [ProcessorId(0, 0)];
-    auto pool = new CacheAwarePool(opt);
-    pool.start();
-    scope (exit) pool.shutdown();
-
-    // Parked: the body ran and its final pre-park check, then nothing moved.
-    int parked()
-    {
-        foreach (_; 0 .. 200)
-        {
-            immutable seen = atomicLoad(gLlcWakeTicks);
-            Thread.sleep(msecs(20));
-            if (seen >= 2 && atomicLoad(gLlcWakeTicks) == seen)
-                return seen;
-        }
-        return -1;
-    }
-
-    immutable before = parked();
-    if (before < 0)
-    {
-        pool.shutdown();
-        assert(false, "worker never parked");
-    }
-    immutable group = cast(ushort) atomicLoad(gLlcWakeGroup);
-    pool.wakeLlc(cast(ushort)(group + 1));
-    Thread.sleep(msecs(20));
-    immutable stayedParked = atomicLoad(gLlcWakeTicks) == before;
-    pool.wakeLlc(group);
-    foreach (_; 0 .. 200)
-    {
-        if (atomicLoad(gLlcWakeTicks) > before)
-            break;
-        Thread.sleep(msecs(5));
-    }
-    immutable woke = atomicLoad(gLlcWakeTicks) > before;
-    // AssertError need not unwind the stack; stop the worker before asserting.
-    pool.shutdown();
-    assert(stayedParked, "wakeLlc woke a worker assigned to another group");
-    assert(woke, "wakeLlc missed its group's worker");
-}
-
-shared int gManagedStarts;
-shared int gManagedPumps;
-shared int gManagedStops;
-shared int gManagedPoolStopped;
-
-void managedTestPoolStopped() nothrow
-{
-    assert(atomicLoad(gManagedStops) == atomicLoad(gManagedStarts));
-    atomicFetchAdd(gManagedPoolStopped, 1);
-}
-
-void managedTestStart(WorkerSelf* w)
-{
-    auto state = new uint;
-    *state = w.workerIndex;
-    w.context = cast(void*) state;
-    atomicFetchAdd(gManagedStarts, 1);
-}
-
-ManagedPumpResult managedTestPump(WorkerSelf* w)
-{
-    assert(w.context !is null);
-    atomicFetchAdd(gManagedPumps, 1);
-    throw new Exception("managed pump failure");
-}
-
-void managedTestStop(WorkerSelf* w)
-{
-    assert(w.context !is null);
-    assert(*cast(uint*) w.context == w.workerIndex);
-    atomicFetchAdd(gManagedStops, 1);
-}
-
-ManagedPumpResult managedTlsFailure(WorkerSelf*)
-{
-    import core.exception : onAssertErrorMsg;
-    onAssertErrorMsg("pump.d", 31, "managed TLS failure");
-    return ManagedPumpResult.idle();
-}
-
-void managedTlsStop(WorkerSelf*)
-{
-    import core.exception : onAssertErrorMsg;
-    // Overwrites the same TLS Error before this worker even exits.
-    onAssertErrorMsg("stop.d", 47, "later stop failure");
-}
-
-unittest
-{
-    import threadpool.failure : WorkerFailure;
-    PoolOptions opt;
-    opt.processors = [ProcessorId(0, 0)];
-    opt.managedWorker = ManagedWorkerHooks(null, &managedTlsFailure, &managedTlsStop, null);
-    auto pool = new CacheAwarePool(opt);
-    pool.start();
-    foreach (_; 0 .. 200)
-    {
-        if (pool.stopRequested) break;
-        Thread.sleep(msecs(5));
-    }
-    pool.shutdown();
-    auto failures = pool.workerFailures();
-    assert(failures.length == 1);
-    auto failure = cast(WorkerFailure!Error) failures[0];
-    assert(failure !is null && failure.msg == "managed TLS failure");
-    assert(failure.file == "pump.d" && failure.line == 31);
-    assert(failure.sourceType == "core.exception.AssertError");
-}
-
-unittest
-{
-    atomicStore(gManagedStarts, 0);
-    atomicStore(gManagedPumps, 0);
-    atomicStore(gManagedStops, 0);
-    atomicStore(gManagedPoolStopped, 0);
-    PoolOptions opt;
-    opt.processors = [ProcessorId(0, 0)];
-    opt.managedWorker = ManagedWorkerHooks(
-        &managedTestStart, &managedTestPump, &managedTestStop,
-        &managedTestPoolStopped);
-    auto pool = new CacheAwarePool(opt);
-    pool.start();
-    foreach (_; 0 .. 200)
-    {
-        if (atomicLoad(gManagedStops) != 0)
-            break;
-        Thread.sleep(msecs(5));
-    }
-    pool.shutdown();
-
-    assert(atomicLoad(gManagedPoolStopped) == 1,
-        "poolStopped runs once, after every worker has joined");
-    assert(atomicLoad(gManagedStarts) == 1);
-    assert(atomicLoad(gManagedPumps) == 1);
-    assert(atomicLoad(gManagedStops) == 1,
-        "managed stop must follow a successful start exactly once");
-    auto failures = pool.workerFailures();
-    assert(failures.length == 1);
-    assert(failures[0].msg == "managed pump failure");
-}
-
-unittest
-{
-    auto saved = gWorkers;
-    scope (exit) gWorkers = saved;
-    gWorkers = new WorkerRec[6];
-    foreach (ref rec; gWorkers)
-    {
-        rec.label = "selected";
-        rec.hasNumber = true;
-        rec.number = 7;
-    }
-    gWorkers[1].llcIndex = 2;
-    gWorkers[2].llcIndex = 1;
-    gWorkers[3].label = "other";
-    gWorkers[4].number = 8;
-    gWorkers[5].hasNumber = false;
-    auto pool = new CacheAwarePool(PoolOptions.init);
-    pool.directorHeld = true;
-    Selection all;
-    all.pool = pool;
-    auto selected = all.llc(0).labeled("selected").numbered(7);
-    auto rec = &gWorkers[0];
-    selected.spin(11);
-    assert(atomicLoad(rec.spinIters) == 11 && atomicLoad(rec.kind) == IdleKind.spin);
-    selected.sleep(msecs(-1));
-    assert(atomicLoad(rec.sleepNs) == 0);
-    selected.sleep(msecs(2));
-    assert(atomicLoad(rec.sleepNs) == 2_000_000 && atomicLoad(rec.kind) == IdleKind.sleep);
-    selected.wait();
-    assert(atomicLoad(rec.kind) == IdleKind.wait);
-    // spin, sleep, sleep and wait each bump the epoch.
-    enum expectedEpoch = 4;
-
-    // expect stores the instant in ticks; readiness, the lead and the hold.
-    assert(atomicLoad(rec.expectTicks) == expectNone);
-    immutable soon = monoNanos() + 5_000_000_000;
-    selected.expect(soon);
-    assert(atomicLoad(rec.expectTicks) == scaleClock(soon, 1_000_000_000L, MonoTime.ticksPerSecond));
-    assert(atomicLoad(gWorkers[1].expectTicks) == expectNone, "only the selected workers");
-    selected.readiness(700, 90);
-    assert(atomicLoad(rec.leadTicks) == microsToTicks(700) && atomicLoad(rec.holdTicks) == microsToTicks(90));
-    selected.expectNothing();
-    assert(atomicLoad(rec.expectTicks) == expectNone);
-    // timing sums the selection's records, and reset asks each worker to clear.
-    auto savedTiming = gTiming;
-    scope (exit) gTiming = savedTiming;
-    gTiming = new WorkerTiming[](gWorkers.length);
-    atomicStore(gTiming[0].windows, 3UL);
-    atomicStore(gTiming[1].windows, 5UL);
-    assert(selected.timing().windows == 3 && selected.timing().workers == 1);
-    assert(all.timing().windows == 8 && all.timing().workers == 6);
-    selected.resetTiming();
-    assert(atomicLoad(rec.timingEpoch) == 1 && atomicLoad(gWorkers[1].timingEpoch) == 0);
-    assert(atomicLoad(rec.epoch) == expectedEpoch);
-    selected.signal();
-    assert(atomicLoad(rec.epoch) == expectedEpoch);
-    foreach (ref excluded; gWorkers[1 .. $])
-        assert(atomicLoad(excluded.epoch) == 0 && atomicLoad(excluded.kind) == IdleKind.wait);
-    all.llc(2).spin();
-    assert(atomicLoad(gWorkers[1].spinIters) == pool.options.spinIters);
-    assert(atomicLoad(gWorkers[1].epoch) == 1);
-    assert(!all.llc(1).llc(0).labeled("other").matches(*rec));
-
-    // Spans past long.max / ticksPerSecond nanoseconds (~9.2 s on POSIX) wrapped.
-    import core.time : hours, seconds;
-    assert(Selection.durationToTicks(hours(1)) == 3600 * MonoTime.ticksPerSecond);
-    assert(Selection.durationToTicks(-seconds(10)) == -10 * MonoTime.ticksPerSecond);
-    selected.sleep(seconds(30));
-    assert(atomicLoad(rec.sleepNs) == 30_000_000_000UL);
-}
+version (unittest) package(threadpool) __gshared bool gInjectStartError;

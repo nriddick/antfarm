@@ -121,6 +121,12 @@ struct WorkerDisposition
     ProcessorId processor; /// ditto
     StartState start;      /// start progress
     PinOutcome outcome;    /// meaningful when `start == placeFailed`
+    /// OS thread ID of this worker (`gettid` on Linux, `GetCurrentThreadId`
+    /// on Windows); 0 before start or when `start != StartState.placed`.
+    /// Valid only while the pool is running: stop targeting it before
+    /// `stopWorkers()`/`shutdown()` so OS thread-ID recycling cannot hit an
+    /// unrelated thread.
+    ulong osThreadId;
 }
 
 /// CPUs of a set of `n` that the automatic worker count leaves without a
@@ -433,9 +439,10 @@ final class PoolResolution
         return true;
     }
 
-    /// A copy that records each worker's placement outcome. `outcomes[i]`
-    /// belongs to `workers[i]`.
-    package PoolResolution withStart(const(PinOutcome)[] outcomes) const
+    /// A copy that records each worker's placement outcome and OS thread ID.
+    /// `outcomes[i]` and `osThreadIds[i]` belong to `workers[i]`.
+    package PoolResolution withStart(const(PinOutcome)[] outcomes,
+        const(ulong)[] osThreadIds = null) const
     {
         auto w = workers.dup;
         bool all = outcomes.length == workers.length;
@@ -444,6 +451,8 @@ final class PoolResolution
             if (i >= outcomes.length) continue;
             d.outcome = outcomes[i];
             d.start = outcomes[i] == PinOutcome.pinned ? StartState.placed : StartState.placeFailed;
+            d.osThreadId = (d.start == StartState.placed && i < osThreadIds.length)
+                ? osThreadIds[i] : 0;
             if (outcomes[i] != PinOutcome.pinned) all = false;
         }
         return new PoolResolution(topology, placement, cpus, requests, sets, w, all);

@@ -106,7 +106,8 @@ g.wait();
 
 `DispatcherOptions.oneFarm()` and `DispatcherOptions.perGroup()` are the
 two documented shapes, honored by `start(opt)` and `start(cpus, opt)`;
-`start()` alone is `perGroup`. `printCounters(counters())` prints the
+`start()` alone is `oneFarm` (matching `DispatcherOptions.init` and
+`spillInline = true`, avoiding unused Farms on other LLC groups). `printCounters(counters())` prints the
 counters flushed by `Dispatcher.stop`: every run since the process started,
 or since the last `discardCounters()` (call it after a warmup).
 

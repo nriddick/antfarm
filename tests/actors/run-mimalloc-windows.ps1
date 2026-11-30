@@ -31,12 +31,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'mimalloc build failed' }
 
     $versionFlag = if ($Compiler -eq 'dmd') { '-version=' } else { '-d-version=' }
-    $compilerArgs = @('-g', '-I.', '-mscrtlib=libcmt',
+    $compilerArgs = @('-g', '-i', '-I.', '-Itests/actors', '-mscrtlib=libcmt',
         ($versionFlag + 'AntfarmActorTestHooks'),
         ($versionFlag + 'AntfarmMimallocV3'), ($versionFlag + 'AntfarmMimallocReal'),
-        'tests/actors/actors_torture.d', 'antfarm/package.d', 'antfarm/allocation.d',
-        'antfarm/templates.d', 'antfarm/actors/package.d', 'antfarm/actors/actor.d', 'antfarm/actors/wave.d',
-        'antfarm/actors/private_actor.d', 'antfarm/actors/mimalloc.d', (Join-Path $libraryDir $libraryName),
+        'tests/actors/actors_torture.d', (Join-Path $libraryDir $libraryName),
         ('-of=' + $binary))
     & $Compiler @compilerArgs
     if ($LASTEXITCODE -ne 0) { throw 'actor torture compilation failed' }

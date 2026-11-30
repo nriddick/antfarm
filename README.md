@@ -18,7 +18,8 @@ each change.
 
 The released version is the latest tag; its heading in [CHANGELOG.md](CHANGELOG.md)
 follows the development sections at the top, and what each release changed
-is there, including the [C/C++ ABI](docs/design/c-abi.md).
+is there, including the [C/C++ ABI](docs/design/c-abi-2-onboarding.md)
+([ABI 1 reference](docs/design/c-abi.md)).
 Supported platforms are Linux x86-64 and Windows x64.
 
 ## Three rules
@@ -115,10 +116,12 @@ carries the same kind of header; the direct compiler commands are in
 
 Start with [c_core.c](examples/c_core.c) for one-thread publication and a
 completion hook, or [cpp_threads.cpp](examples/cpp_threads.cpp) for two
-`std::thread` workers consuming through the C ABI. The threaded example
-subscribes one view per worker, retries partial writes, counts completed work,
-and joins both threads before destroying the Farm. It needs no D runtime
-initialization or foreign-thread attachment.
+`std::thread` workers consuming through the [antfarm.hpp](include/antfarm.hpp)
+move-only RAII wrappers (`antfarm::farm`, `antfarm::producer`,
+`antfarm::consumer`). The threaded example subscribes one view per worker,
+retries partial writes, counts completed work, joins both threads, and lets
+the wrappers release the views, producer, and Farm in reverse order. It needs
+no D runtime initialization or foreign-thread attachment.
 
 Build the core once, then compile and link your application with a native
 toolchain. From the repository root on Linux:
@@ -129,10 +132,13 @@ c++ -std=c++11 -Iinclude examples/cpp_threads.cpp .build/c-abi-ldc2-posix/libant
 .build/cpp-threads
 ```
 
-It prints `native threads: 256 squares summed to 5559680`. The
-[build guide](docs/design/c-abi.md#build-and-run) includes Windows commands
-and the optional host library. [antfarm.h](include/antfarm.h) is the C interface;
-[antfarm.hpp](include/antfarm.hpp) adds C++11 move-only ownership adapters.
+It prints `native threads: 256 squares summed to 5559680`. Start with
+[C ABI 2 onboarding](docs/design/c-abi-2-onboarding.md) for the current C/C++
+surface (including hosts, attachments, and the `af_api` table), alongside the
+[ABI 1 reference and build guide](docs/design/c-abi.md#build-and-run) for
+Windows commands and ABI 1 details. [antfarm.h](include/antfarm.h) is the C
+interface; [antfarm.hpp](include/antfarm.hpp) adds C++11 move-only ownership
+adapters.
 
 ## Read next
 

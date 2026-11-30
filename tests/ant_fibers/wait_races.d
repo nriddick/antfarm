@@ -5,6 +5,7 @@ import ant_fibers.scheduler;
 import core.atomic;
 import core.thread : Thread;
 import core.time : MonoTime, hours, msecs, seconds;
+import test_rig : Rig;
 
 /// Deterministic schedules for the two arbitration windows a wake leaves
 /// open after it has won: a signal that detached its waiters but has not
@@ -17,62 +18,6 @@ void waitRaceSmoke()
     timerClaimBeforeJoinCompletion();
     timerClaimBeforeCancellation();
     signalAfterWaitingCount();
-}
-
-private struct Rig
-{
-    AntFarm* farm;
-    FiberDomain domain;
-    Token token;
-    ConsumerView view;
-
-    void open()
-    {
-        farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                              DEFAULT_SMALL_TABLE_THRESHOLD, false);
-        domain = new FiberDomain(farm);
-        token = farm.registerProducer(Tier.small);
-        subscribeOrThrow(view, farm);
-    }
-
-    void close()
-    {
-        domain.retire();
-        view.unsubscribe();
-        farm.unregisterProducer(token);
-        farm.destroy();
-    }
-
-    /// Publishes one activation and consumes until `expected` has run.
-    void runOne(FiberTask expected)
-    {
-        immutable before = expected.resumeCount;
-        immutable deadline = MonoTime.currTime + msecs(2_000);
-        size_t flushed;
-        while (flushed == 0 && MonoTime.currTime < deadline)
-            flushed = domain.flush(token, 1);
-        assert(flushed == 1, "wait race test could not publish activation");
-        while (expected.resumeCount == before && MonoTime.currTime < deadline)
-            view.consumeNext();
-        assert(expected.resumeCount == before + 1,
-            "wait race test did not dispatch the expected fiber");
-    }
-
-    /// Publishes and consumes until every task in `tasks` has terminated.
-    void runToEnd(FiberTask[] tasks...)
-    {
-        immutable deadline = MonoTime.currTime + msecs(2_000);
-        bool done;
-        while (!done && MonoTime.currTime < deadline)
-        {
-            domain.flush(token);
-            view.consumeNext();
-            done = true;
-            foreach (task; tasks)
-                done = done && task.terminated;
-        }
-        assert(done, "wait race test fibers did not terminate");
-    }
 }
 
 /// A and B wait on S; a signal detaches both. Before it wakes them, C parks
@@ -215,10 +160,11 @@ private void timerClaimBeforeCancellation()
 /// signal (matched 0) and never finish.
 private void signalAfterWaitingCount()
 {
-    auto farm = AntFarm.create(2, 8, 1, 0, 0, 1, 4096,
-                               DEFAULT_SMALL_TABLE_THRESHOLD, false);
-    scope (exit) farm.destroy();
-    auto domain = new FiberDomain(farm);
+    Rig rig;
+    rig.open(subscribe: false, registerToken: false);
+    scope (exit) rig.close();
+    auto farm = rig.farm;
+    auto domain = rig.domain;
     shared int stop;
     auto worker = new Thread({
         auto token = farm.registerProducer(Tier.small);

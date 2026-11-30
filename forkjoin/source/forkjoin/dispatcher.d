@@ -12,7 +12,8 @@
 /// Scheduling order on every participant: pop the own deque (LIFO), poll the
 /// home Farm every `pollEvery` pops or when the deque is empty, then steal:
 /// the hot victim first, then the SMT sibling, then one random victim,
-/// same-group with probability (1 - 1/crossDiv) and another group otherwise.
+/// probing same-group peers first and crossing to another LLC group after
+/// `crossAfter` consecutive local misses (or uniformly when `crossAfter == 0`).
 /// A full deque spills into the home Farm; a refusing Farm runs the children
 /// inline, and so does a thread whose home Farm nobody else consumes (the
 /// caller alone in its group without `callerConsumes`).
@@ -71,9 +72,12 @@ struct DispatcherOptions
     uint pollEvery = 256;
     /// Work-cost class of spilled tables (7: chunk 1, so siblings can split).
     uint avgCost = 7;
-    /// One random steal probe in N goes to another LLC group; 0 picks
-    /// victims uniformly over every participant.
-    uint crossDiv = 8;
+    /// Consecutive same-LLC random steal misses before probing another LLC
+    /// group; once reached, probes alternate cross-group and same-group until
+    /// a steal succeeds. 0 picks victims uniformly over every participant.
+    uint crossAfter = 4;
+    /// Deprecated alias for `crossAfter`.
+    deprecated("use crossAfter") alias crossDiv = crossAfter;
     /// Probe the SMT sibling's deque before a random victim. Only a pinned
     /// worker has a core, so this applies under `WorkerPlacement.pin` (and
     /// to the caller, which `start(cpus)` pins to `cpus[0]`).
@@ -108,12 +112,12 @@ struct DispatcherOptions
     bool spillInline = true;
 
     /// The documented default shape: one Farm shared by every group, idle
-    /// workers parked. Equal to `DispatcherOptions.init`.
+    /// workers parked. Equal to `DispatcherOptions.init` and `Dispatcher.start()`.
     static DispatcherOptions oneFarm() nothrow @nogc @safe { return DispatcherOptions.init; }
 
     /// The scaling shape: one Farm per LLC group, consumed only by its own
-    /// participants, so spills and submissions stay inside a cache domain.
-    /// `Dispatcher.start()` with no arguments uses it.
+    /// participants, so spills (`spillInline = false`) and per-group
+    /// attachments stay inside a cache domain.
     static DispatcherOptions perGroup() nothrow @nogc @safe
     {
         DispatcherOptions o;
@@ -166,13 +170,13 @@ private AntFarm* t_farm;      // home Farm
 private uint[] t_same;        // participant ids in the home group
 private Token* t_token;       // home Farm token, owned by the GroupHost per thread
 private ushort t_llc;         // home group
-private bool t_inCallback;    // inside nodeCall: the view walk is running, do not re-enter it
 private uint t_id;
 private ConsumerView t_view;
 private bool t_consumes;
 private bool t_canSpill;      // some participant consumes t_farm: this one, or another in its group
 private uint t_pops;
 private uint t_hotVictim = uint.max;
+private uint t_localMisses;
 private ulong t_rng;
 private uint t_epoch;
 private uint t_idle; // consecutive failed steps, drives the backoff
@@ -183,12 +187,9 @@ private Stats t_stats;
 /// The one Farm callback: a one-word body holding a `Node*`.
 private extern (C) void nodeCall(const(ulong)* body, size_t) nothrow @nogc @system
 {
-    // A node arriving through the Farm runs inside consumeNext. A nested
-    // runRoot from here steps without polling the view (SPEC 7c).
-    immutable outer = t_inCallback;
-    t_inCallback = true;
+    // A node arriving through the Farm runs inside consumeNext, where
+    // antfarm.inFarmCallback() is true so nested runRoot skips view polls (SPEC 7c).
     runChain(cast(Node*) body[0]);
-    t_inCallback = outer;
 }
 
 /// Publishes `kids` as children of `parent` and returns the one to run
@@ -242,7 +243,7 @@ pragma(inline, false)
 private void forkSlow(Node*[] refused, bool wasEmpty) nothrow @nogc @system
 {
     if (refused.length) spill(refused);
-    if (wasEmpty && anyParked()) wakeOne(); // new stealable work for a sleeper
+    if (wasEmpty && anyParked()) wakeOneIn(t_llc); // new stealable work: prefer our cache domain
 }
 
 private struct OneWordBodies
@@ -268,7 +269,7 @@ private struct OneWordBodies
 private void spill(Node*[] kids) nothrow @nogc @system
 {
     size_t done;
-    while (!g_opt.spillInline && !t_inCallback && t_canSpill && done < kids.length)
+    while (!g_opt.spillInline && !inFarmCallback() && t_canSpill && done < kids.length)
     {
         auto n = cast(size_t) t_farm.write(&nodeCall, OneWordBodies(kids[done .. $]), 1,
             *t_token, g_opt.avgCost);
@@ -319,6 +320,7 @@ private Node* steal() nothrow @nogc @system
     {
         if (auto x = g_deques[t_hotVictim].steal())
         {
+            t_localMisses = 0;
             t_stats.stealSuccesses++;
             return x;
         }
@@ -329,6 +331,7 @@ private Node* steal() nothrow @nogc @system
     if (g_opt.siblingFirst && g_sibling[t_id] != uint.max)
         if (auto x = stealFrom(g_sibling[t_id]))
         {
+            t_localMisses = 0;
             t_stats.siblingSuccesses++;
             return x;
         }
@@ -336,27 +339,38 @@ private Node* steal() nothrow @nogc @system
     auto cross = g_cross[t_id];
     auto same = t_same;
     bool goCross;
-    if (g_opt.crossDiv == 0)
+    if (g_opt.crossAfter == 0)
         goCross = (r >> 32) % g_participants < cross.length;     // uniform over everyone
     else
-        goCross = cross.length != 0 && (same.length < 2 || (r >> 32) % g_opt.crossDiv == 0);
+        goCross = cross.length != 0 && (same.length < 2 || t_localMisses >= g_opt.crossAfter);
     if (goCross)
     {
         t_stats.crossAttempts++;
         auto v = cross[r % cross.length];
         auto x = stealFrom(v);
-        if (x !is null) t_stats.crossSuccesses++;
+        if (x !is null)
+        {
+            t_stats.crossSuccesses++;
+            t_localMisses = 0;
+        }
+        else if (t_localMisses > 0)
+            t_localMisses--;
         return x;
     }
     if (same.length < 2) return null;
     auto v = same[r % same.length];
     if (v == t_id) v = same[(r + 1) % same.length];
-    return stealFrom(v);
+    auto x = stealFrom(v);
+    if (x !is null)
+        t_localMisses = 0;
+    else if (t_localMisses < g_opt.crossAfter)
+        t_localMisses++;
+    return x;
 }
 
 private bool pollFarm() nothrow @nogc @system
 {
-    if (!t_consumes || t_inCallback) return false;
+    if (!t_consumes || inFarmCallback()) return false;
     t_stats.farmPolls++;
     if (t_view.consumeNext())
     {
@@ -597,7 +611,7 @@ struct TaskGroup
         {
             open = true;
             sentinel = Node.init;
-            sentinel.join = &groupJoin;
+            sentinel.join = &completionJoin;
             atomicStore!(MemoryOrder.raw)(sentinel.pending, 1u); // the group's own hold
             done.initialize(true, false);
             atomicOp!"+="(g_rootsLive, 1); // one live root per armed group
@@ -621,13 +635,8 @@ struct TaskGroup
         open = false;
     }
 }
-
-private Node* groupJoin(Node* node) nothrow @nogc @system
-{
-    auto g = cast(TaskGroup*) node;
-    g.done.setIfInitialized();
-    return null;
-}
+static assert(TaskGroup.sentinel.offsetof == RootCompletion.sentinel.offsetof
+    && TaskGroup.done.offsetof == RootCompletion.done.offsetof);
 
 // ---------------------------------------------------------------------------
 // Threadpool worker hooks
@@ -706,6 +715,7 @@ private void enterThread(uint id, ushort llc, bool consumes) nothrow @nogc @syst
     t_deque = g_deques[id];
     t_rng = 0x9E3779B97F4A7C15UL * (id + 1) | 1;
     t_hotVictim = uint.max;
+    t_localMisses = 0;
     t_pops = 0;
     t_token = &groupToken(llc);
     t_consumes = consumes;
@@ -730,6 +740,8 @@ private void leaveThread() nothrow @nogc @system
     t_canSpill = false;
     releaseFrames(); // park this thread's frame slot for the next participant
     t_token = null; // released by the GroupHost after this hook
+    t_hotVictim = uint.max;
+    t_localMisses = 0;
     t_deque = null;
     t_farm = null;
     t_same = null;
@@ -755,11 +767,11 @@ struct Dispatcher
 
     /// Starts the dispatcher on every eligible processor (the first
     /// `maxParticipants` in topology order): the calling thread on the
-    /// first, a pool worker on each of the rest, one Farm per LLC group
-    /// (`DispatcherOptions.perGroup()`).
+    /// first, a pool worker on each of the rest, sharing one Farm
+    /// (`DispatcherOptions.oneFarm()`).
     void start()
     {
-        start(DispatcherOptions.perGroup());
+        start(DispatcherOptions.oneFarm());
     }
 
     /// As `start()`, with `opt` as given: `DispatcherOptions.oneFarm()`

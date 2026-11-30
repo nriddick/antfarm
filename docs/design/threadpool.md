@@ -401,8 +401,9 @@ of the workers it matches into a `TimingStats` while they run;
   100 µs after it), each with a count over 1 ms and the worst.
 - `parkOvershoot`: deadline parks that ran to their deadline, by how far
   past it they returned. For choosing the lead.
-- `burstArrival` and `emptyWindows`: when a window's first work came. For
-  choosing the hold.
+- `burstArrival` and `emptyWindows`: when a window's first work came,
+  timed from just before the body call that found it, since the call
+  returns only after running it. For choosing the hold.
 - `stalls`: for a worker under `spin`, gaps of more than 100 µs between idle
   polls with no work between them, sampled about every 256 PAUSEs.
 - `parks` and `timedParks`.

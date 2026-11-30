@@ -90,9 +90,6 @@ static void reserved_host_close(void) {
     check(af_host_close(h));
 }
 
-static void fatal_notice(const char *s, size_t n, void *p) {
-    (void)p; fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)n, s); fflush(stderr);
-}
 int main(int argc, char **argv) {
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -100,7 +97,7 @@ int main(int argc, char **argv) {
 #endif
     (void)argv; check(af_druntime_init());
     if (argc > 1) {
-        af_set_fatal_handler(fatal_notice, NULL); af_host *h = make_host(0); af_actor_runtime *r = NULL;
+        af_set_fatal_handler(af_test_fatal_observer, NULL); af_host *h = make_host(0); af_actor_runtime *r = NULL;
         check(af_host_create_actors(h, 1, NULL, &r)); af_actor_runtime_destroy(r); return 1;
     }
     exercise(0); exercise(2); reserved_host_close();

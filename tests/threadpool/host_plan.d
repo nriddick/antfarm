@@ -405,3 +405,80 @@ unittest
     plan = planOf(two, single);
     assert(plan.workers == 1 && plan.callerCpus == [ProcessorId(0, 23)] && !plan.callerSharesWorkerCpu);
 }
+
+unittest
+{
+    // 17: HostGroups.all(home) puts `home` first and appends other accepted
+    // groups in index order; unknown or unaccepted `home` is rejected.
+    auto snap = f1();
+    FarmHostOptions opt;
+    opt.groups = HostGroups.all(1);
+    auto plan = planOf(snap, opt);
+    assert(plan.groups == [ushort(1), ushort(0)]);
+    assert(plan.farmGroup == 1);
+    assert(plan.callerCpus == parseCpuList("8-15,24-31"));
+
+    FarmHostOptions bad;
+    bad.groups = HostGroups.all(9);
+    auto probs = problemsOf(snap, bad);
+    assert(probs.any!(p => p.canFind("does not exist")));
+
+    FarmHostOptions unacc;
+    unacc.groups = HostGroups.all(1);
+    unacc.pool.processors = parseCpuList("0-3");
+    probs = problemsOf(snap, unacc);
+    assert(probs.any!(p => p.canFind("group 1 has no accepted CPU")));
+}
+
+unittest
+{
+    // 18: farmPerGroup accounting: every worker is native to its own Farm
+    // (foreignConsumers == 0, !crossGroup), and expectedConsumers is the
+    // largest single group's consumer count rather than the sum across groups.
+    auto snap = f1();
+    FarmHostOptions opt;
+    opt.groups = HostGroups.all(1);
+    opt.farmPerGroup = true;
+    auto plan = planOf(snap, opt);
+    assert(plan.workers == 14);
+    assert(plan.nativeConsumers == 14);
+    assert(plan.foreignConsumers == 0);
+    assert(!plan.crossGroup);
+    assert(plan.expectedConsumers == 7);
+    assert(plan.summary().canFind("one per group"), plan.summary());
+    assert(!plan.summary().canFind("crossGroup"), plan.summary());
+
+    // Without farmPerGroup, workers on the other group are still foreign.
+    opt.farmPerGroup = false;
+    plan = planOf(snap, opt);
+    assert(plan.nativeConsumers == 7 && plan.foreignConsumers == 7 && plan.crossGroup);
+    assert(plan.expectedConsumers == 14);
+}
+
+unittest
+{
+    // 19: allowCrossGroupSteal requires farmPerGroup and sizes every Farm for
+    // worst-case concurrent consumers (totalWorkers + external).
+    auto snap = f1();
+    FarmHostOptions bad;
+    bad.groups = HostGroups.all();
+    bad.allowCrossGroupSteal = true;
+    auto probs = problemsOf(snap, bad);
+    assert(probs.any!(p => p.canFind("allowCrossGroupSteal requires farmPerGroup")));
+
+    FarmHostOptions ok;
+    ok.groups = HostGroups.all();
+    ok.farmPerGroup = true;
+    ok.allowCrossGroupSteal = true;
+    ok.callerConsumes = true;
+    auto plan = planOf(snap, ok);
+    assert(plan.nativeConsumers == 14 && plan.foreignConsumers == 0 && !plan.crossGroup);
+    assert(plan.expectedConsumers == 15);
+    assert(plan.summary().canFind("cross-group steal"), plan.summary());
+
+    // Overflowing MAX_CONSUMERS_LIMIT under worst-case stealing is rejected.
+    FarmHostOptions tooMany = ok;
+    tooMany.farm.extraConsumers = 120;
+    probs = problemsOf(snap, tooMany);
+    assert(probs.any!(p => p.canFind("exceed the Farm's")));
+}

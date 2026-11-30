@@ -1,5 +1,5 @@
-// C++11 application threads + the runtime-free C core; no FarmHost or druntime.
-#include "antfarm.h"
+// C++11 application threads + the runtime-free C++11 ownership wrappers (no druntime).
+#include "antfarm.hpp"
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -24,31 +24,29 @@ static void check(af_status status) {
 }
 
 int main() {
-    af_farm *farm = nullptr;
-    af_token *token = nullptr;
-    af_view *views[2] = {};
-    check(af_create(nullptr, &farm));
-    check(af_register_producer(farm, AF_SMALL, &token));
-    // Subscribe before publishing. Each view has one exclusive owner at a time.
-    for (auto &view : views) {
-        check(af_view_create(&view));
-        check(af_subscribe(view, farm));
-    }
+    antfarm::farm farm;
+    antfarm::producer producer;
+    antfarm::consumer consumers[2];
+    check(antfarm::farm::create(farm));
+    check(antfarm::producer::create(producer, farm, AF_SMALL));
+    // Subscribe before publishing. Each consumer view has one exclusive owner at a time.
+    for (auto &consumer : consumers)
+        check(antfarm::consumer::create(consumer, farm));
+
     std::atomic<bool> stop{false};
     std::thread workers[2];
     for (size_t i = 0; i < 2; ++i) {
-        af_view *view = views[i];
-        workers[i] = std::thread([view, &stop] {
+        antfarm::consumer &consumer = consumers[i];
+        workers[i] = std::thread([&consumer, &stop] {
             while (!stop.load(std::memory_order_acquire)) {
-                if (!af_consume_next(view)) std::this_thread::yield();
+                if (!consumer.poll()) std::this_thread::yield();
             }
         });
     }
     uint64_t indices[count];
     for (size_t i = 0; i < count; ++i) indices[i] = i;
     for (size_t sent = 0; sent < count;) {
-        const size_t accepted = af_write_fixed(farm, square, indices + sent, 1,
-                                               count - sent, token, AF_DEFAULT_COST, nullptr);
+        const size_t accepted = producer.write_fixed(square, indices + sent, 1, count - sent);
         sent += accepted; // Retry only the unaccepted suffix; zero is backpressure.
         if (!accepted) std::this_thread::yield();
     }
@@ -58,12 +56,7 @@ int main() {
     for (auto &worker : workers) worker.join();
     uint64_t sum = 0;
     for (auto value : squares) sum += value;
-    for (auto view : views) {
-        af_unsubscribe(view);
-        af_view_destroy(view);
-    }
-    af_unregister_producer(farm, token);
-    af_destroy(farm);
+    // Destroyed in reverse declaration order after workers join: consumers, producer, farm.
     std::printf("native threads: 256 squares summed to %llu\n", static_cast<unsigned long long>(sum));
     return sum == 5559680 ? 0 : 1;
 }

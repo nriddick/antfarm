@@ -1078,8 +1078,8 @@ timing records, in run order with the reversed run last.
 These runs predate `11d5db0`. A park that returned after its instant but
 inside the hold, once the next instant had been named, was then in no
 count, so "not ready within 100 µs" undercounts such late parks and the
-shortfall in "windows recorded" includes them. The table has not been
-rerun.
+shortfall in "windows recorded" includes them. They were rerun after it;
+see "Rerun after `11d5db0`" below.
 
 | placement | not ready within 100 µs | of those, the park ran past the whole window | over 1 ms late | worst | windows recorded |
 |---|---|---|---|---|---|
@@ -1106,6 +1106,63 @@ rerun.
   1 ms bound ended about one park in ten before its lead there; under a
   1 ms system timer period it would end every one, which was not run.
 
+#### Rerun after `11d5db0` (2026-11-23)
+
+The same four runs, on `ae0b57c` with the `noteBurst` change below (which
+does not touch these figures: `expect-test`'s units take no time). Same
+host and build (LDC 1.42.0, `-g -O1`), on AC under the Balanced plan, the
+system timer at 1 ms before and after every run.
+
+| placement | not ready within 100 µs | of those, the park ran past the whole window | over 1 ms late | worst | windows recorded |
+|---|---|---|---|---|---|
+| `free` | 14, 36, 23, 35 | 8, 19, 10, 23 | 0, 0, 0, 0 | 0.3, 0.3, 0.5, 0.3 ms | 19,204 |
+| `group`, a mask over the 14 accepted processors | 9, 100, 419, 1,355 | 4, 80, 387, 1,294 | 0, 0, 0, 0 | 0.3, 0.3, 0.5, 0.4 ms | 19,204 |
+| `pin` | 756, 889, 474, 1,034 | 634, 811, 444, 932 | 483, 636, 353, 783 | 40.5, 25.4, 15.2, 31.7 ms | 18,440 to 19,003 |
+
+- **Every window is now recorded** for `free` and `group`: 19,204 in every
+  run, against 19,128 to 19,197 masked before. The late parks that were in
+  no count are now in the second column.
+- **The order still holds**, but the mask's spread is wider: from 9 late
+  windows, level with unconfined, in the first run to 1,355 (7.1%) in the
+  reversed run, where it followed `pin`. Its late windows are still parks
+  that ended as the window closed (worst 261 to 371 µs; 4 to 1,368 parks
+  overshot by 1.5 to 2 ms, against 10 to 23 unconfined). As before, the
+  reversed run was the worst for the mask, so heat and order are not told
+  apart from the mask itself.
+- **Pinned workers still lose instants outright**: 201 to 760 of 19,204
+  were never recorded, instants that passed while a worker was stalled in
+  an earlier park.
+- **Bursts were found without a wake**: of about 5,700 to 6,400 windows
+  that found work in a run, 4 to 34 found it 50 µs or more after the instant.
+- **No lead, 1 ms hold** (the leg `11d5db0` added, 1 s unconfined): all 964
+  windows recorded in every run, 687 to 837 of them parked late, 0 to 2
+  missed.
+- **Under the hosts' policy**: 962 to 964 of 964 windows ready. With the
+  system timer at 1 ms the 1 ms bound still ended about one park in ten
+  before its lead (1,039 to 1,068 deadline parks for 964 windows), not
+  every one as expected above. Why was not looked into: the bound is the
+  wait's own timeout, on the system tick.
+
+#### The first work of a window is timed before it runs (2026-11-23)
+
+A worker in a window that has seen no work reports the first work it finds
+(`noteBurst`), and that look settles `ready` against `spinningLate` and
+gives `burstArrival`. Until this change it read the clock after the body
+call returned, and the body returns only after running the work. With a
+first unit longer than 100 µs a worker that found the burst at once was
+counted `spinningLate`, and its arrival was the unit's run time later. The
+loop now reads the clock just before each body call while it is in such a
+window, one read per call there, and passes it.
+
+Found with a staffing harness on this laptop that keeps its own record of
+each worker's first look: 13 unconfined workers, 64 units of about 110 µs
+a burst at 240 Hz, 2 s runs, two each. Before, 5,604 and 5,605 of 6,240
+windows were `spinningLate` and almost every arrival was 100 to 250 µs;
+after, 0 and 6, with arrivals under 50 µs, and the harness's own measure
+put 0 to 0.5% of first looks over 100 µs. `expect-test`'s units take no time, so
+its figures here and on the 5900XT are not affected; any burst whose first
+unit runs longer than 100 µs is.
+
 Other measurements, one host and rough:
 
 - **Managed deadlines.** With 13 idle workers given a 5 ms deadline, the
@@ -1128,7 +1185,8 @@ Other measurements, one host and rough:
 
 What these do not show:
 
-- The system timer period during the readiness runs. It was not recorded.
+- The system timer period during the first readiness runs. It was not
+  recorded; during the rerun it was 1 ms.
 - A machine with several LLC groups, where `group` is the default. The
   masked row is a mask over this host's six P-core primaries and eight
   E-cores. The 5900XT below has two.

@@ -22,9 +22,6 @@ static void table_done(void *p) { test_add((test_atomic *)p, UINT32_MAX); }
 static void nested(const uint64_t *b, size_t n) { (void)b; (void)n; af_host_step(live_host); }
 static void gc_in_callback(const uint64_t *b, size_t n) { (void)b; (void)n; af_druntime_gc_collect(); }
 static size_t emit_control(void *context, af_token *token) { (void)token; af_host_step((af_host *)context); return 0; }
-static void fatal_notice(const char *s, size_t n, void *p) {
-    CHECK(p == &pending); fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)n, s); fflush(stderr);
-}
 static void check(af_status status) {
     if (status != AF_OK) { fprintf(stderr, "status %u: %s\n", status, af_last_error_message()); abort(); }
 }
@@ -195,7 +192,9 @@ int main(int argc, char **argv) {
     CHECK(af_druntime_shutdown() == AF_BUSY); check(af_druntime_detach_thread());
     setvbuf(stdout, NULL, _IONBF, 0); /* progress survives a crash in the runner's capture */
     if (argc > 1) {
-        af_set_fatal_handler(fatal_notice, &pending);
+        void *fatal_ctx = NULL;
+        fatal_ctx = &fatal_ctx;
+        af_set_fatal_handler(af_test_fatal_observer, &fatal_ctx);
         live_host = make_host(0); af_farm *f = af_host_farm(live_host);
         if (!strcmp(argv[1], "error")) { /* a D Error in close aborts; it is never a status */
             antfarm_test_error_failure(live_host); af_host_close(live_host);

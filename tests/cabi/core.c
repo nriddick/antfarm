@@ -13,10 +13,6 @@ static void twice(const uint64_t *b, size_t n) { ++calls; for (size_t i = 0; i <
 static void completed(void *p) { ++*(unsigned *)p; }
 static void nested(const uint64_t *b, size_t n) { (void)b; (void)n; af_consume_next(current_view); }
 static void nested_hook(void *p) { af_unsubscribe((af_view *)p); }
-static void fatal_notice(const char *s, size_t n, void *p) {
-    CHECK(p == &total);
-    fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)n, s); fflush(stderr);
-}
 static af_farm *make_farm(uint64_t quota) {
     af_options o; af_options_default(&o);
     o.ring_mib = 2; o.expected_consumers = 4; o.max_bulk_producers = 0;
@@ -214,7 +210,9 @@ static void concurrent_registration(void) {
     af_destroy(f);
 }
 static void death(const char *which) {
-    af_set_fatal_handler(fatal_notice, &total);
+    void *fatal_ctx = NULL;
+    fatal_ctx = &fatal_ctx;
+    af_set_fatal_handler(af_test_fatal_observer, &fatal_ctx);
     af_farm *f = make_farm(64); af_token *t = NULL;
     CHECK(af_register_producer(f, AF_SMALL, &t) == AF_OK);
     current_view = subscribe(f);

@@ -80,18 +80,8 @@ private uint options(const(af_group_options)* supplied, out GroupHostOptions opt
         o.worker_tokens > 1 || o.caller_processor.reserved)
         return setError(AF_INVALID, "invalid group options");
     opt = GroupHostOptions.init;
-    opt.workers = h.workers;
-    opt.groups = o.group_mode == 0 ? HostGroups.automatic() : o.group_mode == 1 ? HostGroups.all() : HostGroups.only(cast(ushort)o.group_index);
-    opt.caller = h.caller_placement == 0 ? CallerPlacement.unchanged : h.caller_placement == 1 ? CallerPlacement.confine : CallerPlacement.pin;
-    opt.callerConsumes = h.caller_consumes != 0;
-    opt.idle = cast(WorkerIdle)h.idle;
-    opt.idleTimeout = h.idle_timeout_ns == ulong.max ? Duration.max : dur!"nsecs"(cast(long)h.idle_timeout_ns);
-    opt.pool.skipSmtSiblings = h.skip_smt_siblings != 0;
-    opt.farm.ringMiB = h.ring_mib; opt.farm.k = h.segments;
-    opt.farm.extraSmallProducers = h.extra_small_producers; opt.farm.bulkProducers = h.bulk_producers;
-    opt.farm.quotaBulk = h.bulk_quota_words; opt.farm.quotaSmall = h.small_quota_words;
-    opt.farm.extraConsumers = h.extra_consumers; opt.farm.smallThreshold = h.small_table_threshold;
-    opt.farm.hugePages = h.huge_pages != 0;
+    copyCommonHostOptions(h, opt);
+    opt.groups = hostGroupsOf(o.group_mode, o.group_index);
     opt.farmPerGroup = o.farm_per_group != 0;
     opt.callerProcessor = ProcessorId(o.caller_processor.group, o.caller_processor.processor);
     opt.workerTokens = o.worker_tokens != 0;
@@ -163,17 +153,7 @@ extern(C) uint af_group_resolve(const(af_group_options)* supplied, af_processor*
     try
     {
         auto res = GroupHost.resolve(opt);
-        *count = res.workers.length;
-        if (output is null && capacity == 0) return setError(AF_OK);
-        if (capacity < *count) return setError(AF_FULL, "group resolution output too small");
-        auto topo = CacheAwarePool.topology();
-        // One entry per worker with its physical group. A worker has a
-        // processor of its own only when pinned; otherwise group and
-        // processor are 0xFFFF, as in `caller_processor`'s "none".
-        foreach (i, ref w; res.workers)
-            output[i] = w.pinned ? af_processor(w.processor.group, w.processor.lp, w.llcIndex, 0)
-                : af_processor(ushort.max, ushort.max, w.llcIndex, 0);
-        return setError(AF_OK);
+        return writeResolvedWorkers(res.workers, output, capacity, count, "group resolution output too small");
     }
     catch (Throwable e) { return runtimeException(e); }
 }
@@ -186,9 +166,8 @@ extern(C) uint af_group_start(const(af_group_options)* supplied, GroupBody body,
     if (body is null) return setError(AF_INVALID, "null worker body");
     GroupHostOptions opt;
     if (auto s = options(supplied, opt)) return s;
-    auto h = cast(af_group_host*) malloc(af_group_host.sizeof);
+    auto h = allocate!af_group_host();
     if (h is null) return setError(AF_ALLOCATION_FAILED, "group handle allocation failed");
-    *h = af_group_host.init;
     h.body = body; h.stop = stop; h.context = context;
     GC.addRange(h, af_group_host.sizeof);
     // Workers can run before the constructor returns. Their bridge only uses

@@ -72,14 +72,18 @@ when a deque is full. One frame pointer is the unit in both.
   is discarded, never torn.
 - **Scheduling order.** Pop own deque; every `pollEvery` pops and whenever
   the deque is empty, `consumeNext` once on the home view; then steal: hot
-  victim, SMT sibling, one random victim (same group with probability
-  `1 - 1/crossDiv`); then pause. The Farm poll is load-bearing: a subscribed
+  victim, SMT sibling, one random victim (probing same-group peers first and
+  crossing to another LLC group after `crossAfter` consecutive local misses,
+  then alternating cross/local until a steal succeeds; `crossAfter == 0` picks
+  uniformly); then pause. The Farm poll is load-bearing: a subscribed
   view that never advances pins ring reclamation for every writer.
 - **Parking.** Through the threadpool's protocol only. After `spinSteps`
   consecutive failed steps the body returns `false`; the pool arms the
   worker's wait word and its bit in the pool's armed bitmap and calls the
   body again; the recheck returns `false`; the pool parks it. A waker
-  (`wakeOneArmed`) clears a set bit with CAS and calls `wakeWorker`, which
+  (`wakeOneIn(t_llc)` on deque push—preferring the pusher's LLC group and
+  falling back to `wakeOneArmed`—plus `wakeOneArmed` / `wakeOneIn` on spills
+  and root submissions) clears a set bit with CAS and calls `wakeWorker`, which
   exchanges the armed word: a worker armed but not yet asleep returns from
   `parkWorker` at once, so no wake is lost. Wakers: a push that made an empty deque non-empty, a
   spill, a root submission. Each wakes one; a woken worker that forks wakes

@@ -245,11 +245,8 @@ static void early_completion(void) {
     af_actor_wave_destroy(w); retire(&x, &o); teardown(&x);
 }
 #endif
-static void fatal_notice(const char *s, size_t n, void *p) {
-    (void)p; fprintf(stderr, "C_FATAL_OBSERVER: %.*s\n", (int)n, s); fflush(stderr);
-}
 static void deaths(const char *name) {
-    af_set_fatal_handler(fatal_notice, NULL);
+    af_set_fatal_handler(af_test_fatal_observer, NULL);
     if (!strncmp(name, "tail-", 5)) { callback_tail(name); return; }
     fixture x = setup(1); unsigned output = 0, delta = 1; af_actor_handle a;
     create(&x, &output, 0, &a);
