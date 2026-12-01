@@ -11,9 +11,10 @@
 ///
 /// Scheduling order on every participant: pop the own deque (LIFO), poll the
 /// home Farm every `pollEvery` pops or when the deque is empty, then steal:
-/// the hot victim first, then the SMT sibling, then one random victim,
-/// probing same-group peers first and crossing to another LLC group after
-/// `crossAfter` consecutive local misses (or uniformly when `crossAfter == 0`).
+/// the hot victim first, then the SMT sibling, then one random victim:
+/// same-group with probability (1 - 1/crossDiv) and another group otherwise,
+/// or, with `crossAfter` set, same-group until that many consecutive local
+/// misses and then alternating with another group.
 /// A full deque spills into the home Farm; a refusing Farm runs the children
 /// inline, and so does a thread whose home Farm nobody else consumes (the
 /// caller alone in its group without `callerConsumes`).
@@ -72,12 +73,18 @@ struct DispatcherOptions
     uint pollEvery = 256;
     /// Work-cost class of spilled tables (7: chunk 1, so siblings can split).
     uint avgCost = 7;
-    /// Consecutive same-LLC random steal misses before probing another LLC
-    /// group; once reached, probes alternate cross-group and same-group until
-    /// a steal succeeds. 0 picks victims uniformly over every participant.
-    uint crossAfter = 4;
-    /// Deprecated alias for `crossAfter`.
-    deprecated("use crossAfter") alias crossDiv = crossAfter;
+    /// One random steal probe in N goes to another LLC group; 0 picks
+    /// victims uniformly over every participant. Ignored when `crossAfter`
+    /// is set.
+    uint crossDiv = 8;
+    /// Opt-in local-first stealing: random probes stay in the participant's
+    /// own LLC group until this many consecutive misses there, then alternate
+    /// with another group until a steal succeeds. 0 (the default) uses
+    /// `crossDiv`. On the 5900XT (two LLC groups) `crossAfter = 4` was level
+    /// on fib(36) and 12 to 20% slower on an 8M-element `forkJoinReduce`
+    /// (about 1 ms) at 16 and 32 participants, where work must reach the
+    /// other group quickly.
+    uint crossAfter = 0;
     /// Probe the SMT sibling's deque before a random victim. Only a pinned
     /// worker has a core, so this applies under `WorkerPlacement.pin` (and
     /// to the caller, which `start(cpus)` pins to `cpus[0]`).
@@ -339,10 +346,12 @@ private Node* steal() nothrow @nogc @system
     auto cross = g_cross[t_id];
     auto same = t_same;
     bool goCross;
-    if (g_opt.crossAfter == 0)
+    if (g_opt.crossAfter != 0)
+        goCross = cross.length != 0 && (same.length < 2 || t_localMisses >= g_opt.crossAfter);
+    else if (g_opt.crossDiv == 0)
         goCross = (r >> 32) % g_participants < cross.length;     // uniform over everyone
     else
-        goCross = cross.length != 0 && (same.length < 2 || t_localMisses >= g_opt.crossAfter);
+        goCross = cross.length != 0 && (same.length < 2 || (r >> 32) % g_opt.crossDiv == 0);
     if (goCross)
     {
         t_stats.crossAttempts++;

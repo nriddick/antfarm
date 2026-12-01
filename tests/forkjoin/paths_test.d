@@ -227,7 +227,7 @@ bool runPathsTest()
         if (cpus.length >= 2)
         {
             DispatcherOptions o;
-            o.crossAfter = 0;
+            o.crossDiv = 0;
             o.farmPerGroup = true;
             Dispatcher d;
             d.start(cpus, o);

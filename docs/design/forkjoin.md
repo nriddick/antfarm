@@ -72,10 +72,10 @@ when a deque is full. One frame pointer is the unit in both.
   is discarded, never torn.
 - **Scheduling order.** Pop own deque; every `pollEvery` pops and whenever
   the deque is empty, `consumeNext` once on the home view; then steal: hot
-  victim, SMT sibling, one random victim (probing same-group peers first and
-  crossing to another LLC group after `crossAfter` consecutive local misses,
-  then alternating cross/local until a steal succeeds; `crossAfter == 0` picks
-  uniformly); then pause. The Farm poll is load-bearing: a subscribed
+  victim, SMT sibling, one random victim (another LLC group with probability
+  1/`crossDiv`, uniformly over everyone when `crossDiv == 0`; with the opt-in
+  `crossAfter`, same-group peers until that many consecutive local misses,
+  then alternating cross/local until a steal succeeds); then pause. The Farm poll is load-bearing: a subscribed
   view that never advances pins ring reclamation for every writer.
 - **Parking.** Through the threadpool's protocol only. After `spinSteps`
   consecutive failed steps the body returns `false`; the pool arms the
