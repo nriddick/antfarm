@@ -453,30 +453,23 @@ private ulong actorWaveBodyWord(PayloadBody body, size_t index)
         *cast(shared ulong*) (body.ptr + index));
 }
 
-private void loadWaveHeader(const(ulong)* ptr, size_t words, size_t expected,
-        string lenMsg, string idMsg, out ActorSlot* slot, out ulong generation,
-        out ActorWave* wave) nothrow @nogc @system
-{
-    if (words != expected) fatal(lenMsg);
-    auto body = ptr[0 .. words];
-    slot = cast(ActorSlot*) cast(void*) actorWaveBodyWord(body, 0);
-    generation = actorWaveBodyWord(body, 1);
-    wave = cast(ActorWave*) cast(void*) actorWaveBodyWord(body, 2);
-    if (slot is null || wave is null) fatal(idMsg);
-}
-
+// The two payload callbacks decode their header inline. 421acf4 shared it
+// through a loadWaveHeader helper (out parameters, message strings); a
+// callback runs once per actor per wave, and actor_churn's caller-only
+// `wave` cell lost 11% (27.4 -> 24.7 M actor cycles/s on the 5900XT) until
+// the inline decode came back.
 private extern(C) void erasedActorWavePayloadCallback(const(ulong)* ptr, size_t words)
     nothrow @nogc @system
 {
-    ActorSlot* slot;
-    ulong generation;
-    ActorWave* wave;
-    loadWaveHeader(ptr, words, 5, "erased actor wave payload length corrupt",
-        "erased actor wave payload identity corrupt", slot, generation, wave);
+    if (words != 5) fatal("erased actor wave payload length corrupt");
     auto body = ptr[0 .. words];
+    auto slot = cast(ActorSlot*) cast(void*) actorWaveBodyWord(body, 0);
+    immutable generation = actorWaveBodyWord(body, 1);
+    auto wave = cast(ActorWave*) cast(void*) actorWaveBodyWord(body, 2);
     auto operation = cast(ActorErasedWaveOperation) actorWaveBodyWord(body, 3);
     auto context = cast(void*) actorWaveBodyWord(body, 4);
-    if (operation is null) fatal("erased actor wave payload identity corrupt");
+    if (slot is null || wave is null || operation is null)
+        fatal("erased actor wave payload identity corrupt");
     if (!dispatchActorWavePayload!(ActorErasedBorrow, invokeErasedWave)(
             slot, generation, operation, context))
         wave.setStatusBits(waveInterruptedBit);
@@ -484,11 +477,14 @@ private extern(C) void erasedActorWavePayloadCallback(const(ulong)* ptr, size_t 
 
 private extern(C) void actorWavePayloadCallback(T, alias operation)(const(ulong)* bodyPtr, size_t bodyWords) nothrow @nogc @system
 {
-    ActorSlot* slot;
-    ulong generation;
-    ActorWave* wave;
-    loadWaveHeader(bodyPtr, bodyWords, 3, "actor wave payload length corrupt",
-        "actor wave payload identity corrupt", slot, generation, wave);
+    auto body = bodyPtr[0 .. bodyWords];
+    if (body.length != 3)
+        fatal("actor wave payload length corrupt");
+    auto slot = cast(ActorSlot*) cast(void*) actorWaveBodyWord(body, 0);
+    immutable generation = actorWaveBodyWord(body, 1);
+    auto wave = cast(ActorWave*) cast(void*) actorWaveBodyWord(body, 2);
+    if (slot is null || wave is null)
+        fatal("actor wave payload identity corrupt");
     if (!dispatchActorWavePayload!(T, operation)(slot, generation))
         wave.setStatusBits(waveInterruptedBit);
 }
