@@ -230,7 +230,9 @@ functional check on one LLC group.
   3% once fixed). Overloaded, the other group doubles the work done: group 0
   alone refused 70,500 tables in 3 s, with stealing none. A thief's pins
   can shorten a producer's write while it walks (about 750 of 9.6 M jobs
-  in that run); writers must already handle a short write.
+  in that run); writers must already handle a short write. Run live
+  through a `GroupHost` raw body only: the `FarmHost` and managed lanes
+  call the same function but were not run with stealing on.
 - forkjoin: `Dispatcher.start()` with no arguments shares one Farm
   (`oneFarm`, equal to `DispatcherOptions.init`); it was `perGroup`.
   `crossAfter` is opt-in local-first stealing: random probes stay in the
@@ -248,34 +250,49 @@ functional check on one LLC group.
   `dtor` -12% with the generic range), and the wave payload callbacks
   decode their header inline (caller-only `wave` -11% through the shared
   helper).
+- antfarm: 421acf4's refactor of the Farm core (`antfarm/package.d`) is
+  not kept: it changed no behaviour and took `throughput`'s payload peak
+  (8 consumers, one-word uniform bodies) from about 2,300 to about
+  1,650 Mpps. `inFarmCallback` stays public, as threadpool and fork-join
+  now call it.
 - tests: the large suites are split by subject (`tests/private`,
   `tests/actors`, `tests/farm`, `tests/ant_fibers`, `tests/ant_uv`) and the
-  threadpool and topology unittests moved to `tests/threadpool`; no case
-  was dropped. tools/perf: shared harness code is factored out, and
-  `make perf-fast` is a smoke run over seven areas.
+  threadpool and topology unittests moved to `tests/threadpool`. An audit
+  of the split found every case in its new place except two asserts of a
+  removed helper (`Selection.durationToTicks`); some Fiber and private
+  drain timeouts are longer (2 s to 5 s, one shared 60 s deadline to one
+  per drain). tools/perf: shared harness code is factored out, and
+  `make perf-fast` is a smoke run over seven areas (no baseline: it
+  reports, it does not compare).
 
 Native Linux on the 5900XT (2026-11-30, two LLC groups, Linux 7.3.6, LDC
-1.43.0, DMD 2.113.0): the Windows host's `421acf4` and `0e4f088`, with the
-fixes above on top (`574a861`). `make check-mimalloc` passes (8 min 46 s).
-The live tests that need two groups ran: `crossGroupStealLive`,
-`crossGroupStealProgress` and `workerOsThreadIds` (host-test under LDC,
-DMD and LDC release), and `perfRank` matches
-`amd_pstate_prefcore_ranking` on all 32 CPUs (group 0 ranks 206 to 236,
-group 1 166 to 201). Cross-group stealing under ThreadSanitizer (a probe
-outside the suite: group 0 keeping up, overloaded, and in between) reported
-nothing, and every one of 5.6 to 7.3 M jobs a run ran exactly once.
-`make perf-fast` builds and runs its 17 cells in 3.8 s. Perf gate,
-`ae0b57c` against `574a861` on `ae0b57c`'s actor_churn: within 2% on most
-cells; `subset` +188% and +55% (1% and 10%) and `subset-whole` +22% on
-the host path at six consumers (the growing pause); `tree-cont` and
-`tree-pipelined` -3.0% and -3.4% (20 pairs), about 2.5 points of it the
-growing pause and the rest, on `tree-cont`, the restored body structs.
-`ConsumerView.claimedRuns` costs nothing measurable at six consumers and
-2 to 3% on caller-only `subset` (20 pairs, functions aligned on both
-sides, where one ref against itself is within 1%). Fork-join on 16 and 32
-participants: fib(36) and an 8M-element `forkJoinReduce` level with
-`ae0b57c` (`0e4f088` alone was 1 to 3% faster on fib(36), a difference
-that goes away with every function aligned on both sides).
+1.43.0, DMD 2.113.0): the Windows host's `421acf4` and `0e4f088` with the
+fixes above (`be3c5fb`). `make check-mimalloc` passes (8 min 48 s). The
+live tests that need two groups ran (`crossGroupStealLive`,
+`crossGroupStealProgress`, `workerOsThreadIds`, host-test under LDC, DMD
+and LDC release), and `perfRank` matches `amd_pstate_prefcore_ranking` on
+all 32 CPUs (group 0 ranks 206 to 236, group 1 166 to 201). Cross-group
+stealing under ThreadSanitizer (a probe outside the suite: group 0
+keeping up, overloaded and in between) reported nothing, and each of 5.6
+to 7.3 M jobs a run ran exactly once. OMMe's Ant Farm modules compile
+against `be3c5fb` and `ae0b57c`, not against `0e4f088` (`cadenceGrid`).
+`make perf-fast` builds and runs its 17 cells in 3.8 s.
+
+Performance against `ae0b57c`, each benchmark built from `ae0b57c`'s own
+source against both runtimes (the rewritten `actor_churn` agrees with the
+old one within 1.5% on the same runtime). Perf gate, actor_churn, five
+pairs: on the host path at six consumers every cell is within 1% except
+`dtor` -2.5%, `subset` +184%, +55% and +6% (1, 10, 100%) and
+`subset-whole` +25%, from the growing pause; on the default path every
+cell is within 2.6% except `subset` at 10% (-4.2% at six consumers,
+-7.9% caller-only) and caller-only `subset` at 1% (-5.0%). With every
+function aligned on both sides `subset` at 10% is level and caller-only
+`subset` at 1% is still 4.7% behind; swapping the actors files back one
+at a time moves it 1 to 2% each, and it is not otherwise explained.
+Payload peak, `dual`, `tail`, `fiber_mt` and the Fiber `scaling` cells:
+within their run-to-run spread (-3% to +11%; `scaling` runs are 0.2 to
+1 ms). Fork-join on 16 and 32 participants: fib(36) and an 8M-element
+`forkJoinReduce` level with `ae0b57c`.
 
 Native Linux on the 5900XT (2026-11-22, two LLC groups, Linux 7.3.1, LDC
 1.43.0, DMD 2.113.0, `92e1cd5`; the record is in
