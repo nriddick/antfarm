@@ -204,6 +204,78 @@ functional check on one LLC group.
 - tools/perf: the perf gate takes `--base-dflag` and `--candidate-dflag`,
   compiler flags for one side's build, so one ref can be compared with
   itself built two ways.
+- threadpool: for OMMe's friction report AF-011.
+  `WorkerDisposition.osThreadId` and `Selection.osThreadIds()` give each
+  worker's OS thread id (`gettid`, `GetCurrentThreadId`) while the pool
+  runs, so a caller can set a worker's scheduling standing from another
+  thread. `LogicalProcessor.perfRank` and `LlcDomain.minPerfRank`/
+  `maxPerfRank` report the firmware's core ranking (Linux
+  `cpufreq/amd_pstate_prefcore_ranking`, else `acpi_cppc/highest_perf`;
+  Windows `SchedulingClass`); nothing places by it. `HostGroups.all(home)`
+  is every accepted group with `home` first. `GroupHost` now passes
+  `farmPerGroup` to its plan, so its summary no longer calls one Farm per
+  group cross-group.
+- threadpool: opt-in cross-group stealing, `allowCrossGroupSteal` on
+  `GroupHostOptions` and `FarmHostOptions` (needs `farmPerGroup`). A worker
+  whose own Farm is empty subscribes to another group's Farm whose write
+  tail moved, runs work while its own stays quiet, and unsubscribes before
+  it returns (`stealRemoteFarm`, which a consuming attachment may call);
+  every Farm is sized for every worker. `wakeOnePrefer(llc)` wakes a
+  worker of `llc` or, failing that, any. A visit counts as progress only
+  when it ran work (`ConsumerView.claimedRuns`): `consumeNext` is also
+  true for a table it only steps past, and with that as progress a thief
+  never parked while another group's workers kept up with their own Farm
+  (on the 5900XT, a table of 16 short jobs every 5 µs into group 0: the
+  other group's seven workers used 39% of their CPUs for 9% of the jobs;
+  3% once fixed). Overloaded, the other group doubles the work done: group 0
+  alone refused 70,500 tables in 3 s, with stealing none. A thief's pins
+  can shorten a producer's write while it walks (about 750 of 9.6 M jobs
+  in that run); writers must already handle a short write.
+- forkjoin: `Dispatcher.start()` with no arguments shares one Farm
+  (`oneFarm`, equal to `DispatcherOptions.init`); it was `perGroup`.
+  `crossAfter` is opt-in local-first stealing: random probes stay in the
+  participant's group until that many consecutive misses there. It is off
+  by default, and `crossDiv` (one random probe in N to another group, 8)
+  keeps its meaning: as the default (`crossAfter = 4`) it was level on
+  fib(36) and 12 to 20% slower on an 8M-element `forkJoinReduce` at 16 and
+  32 participants on the 5900XT.
+- actors: the private and wave runtimes were refactored (shared MPSC
+  push and drain helpers, one wave launch and emit path, shared geometry
+  and teardown helpers). Two pieces of it were slower and are back as they
+  were: private waves and root batches publish through their own
+  `ChildBodies`/`RootBodies` structs rather than one generic range
+  (actor_churn at six consumers: `subset-whole` -56%, `private` -11%,
+  `dtor` -12% with the generic range), and the wave payload callbacks
+  decode their header inline (caller-only `wave` -11% through the shared
+  helper).
+- tests: the large suites are split by subject (`tests/private`,
+  `tests/actors`, `tests/farm`, `tests/ant_fibers`, `tests/ant_uv`) and the
+  threadpool and topology unittests moved to `tests/threadpool`; no case
+  was dropped. tools/perf: shared harness code is factored out, and
+  `make perf-fast` is a smoke run over seven areas.
+
+Native Linux on the 5900XT (2026-11-30, two LLC groups, Linux 7.3.6, LDC
+1.43.0, DMD 2.113.0): the Windows host's `421acf4` and `0e4f088`, with the
+fixes above on top (`574a861`). `make check-mimalloc` passes (8 min 46 s).
+The live tests that need two groups ran: `crossGroupStealLive`,
+`crossGroupStealProgress` and `workerOsThreadIds` (host-test under LDC,
+DMD and LDC release), and `perfRank` matches
+`amd_pstate_prefcore_ranking` on all 32 CPUs (group 0 ranks 206 to 236,
+group 1 166 to 201). Cross-group stealing under ThreadSanitizer (a probe
+outside the suite: group 0 keeping up, overloaded, and in between) reported
+nothing, and every one of 5.6 to 7.3 M jobs a run ran exactly once.
+`make perf-fast` builds and runs its 17 cells in 3.8 s. Perf gate,
+`ae0b57c` against `574a861` on `ae0b57c`'s actor_churn: within 2% on most
+cells; `subset` +188% and +55% (1% and 10%) and `subset-whole` +22% on
+the host path at six consumers (the growing pause); `tree-cont` and
+`tree-pipelined` -3.0% and -3.4% (20 pairs), about 2.5 points of it the
+growing pause and the rest, on `tree-cont`, the restored body structs.
+`ConsumerView.claimedRuns` costs nothing measurable at six consumers and
+2 to 3% on caller-only `subset` (20 pairs, functions aligned on both
+sides, where one ref against itself is within 1%). Fork-join on 16 and 32
+participants: fib(36) and an 8M-element `forkJoinReduce` level with
+`ae0b57c` (`0e4f088` alone was 1 to 3% faster on fib(36), a difference
+that goes away with every function aligned on both sides).
 
 Native Linux on the 5900XT (2026-11-22, two LLC groups, Linux 7.3.1, LDC
 1.43.0, DMD 2.113.0, `92e1cd5`; the record is in
