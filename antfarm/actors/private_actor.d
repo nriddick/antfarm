@@ -1135,30 +1135,30 @@ private bool computeChildGeometry(size_t capacity, bool subsets,
 
 private struct MemSpan { size_t bytes, alignment; }
 
-private struct SlicePtrRange(E, bool byAddr = false)
-{
-    E[] items;
-    ulong[1] scratch;
-    @property bool empty() const nothrow @nogc { return items.length == 0; }
-    @property size_t length() const nothrow @nogc { return items.length; }
-    @property typeof(this) save() nothrow @nogc { return this; }
-    @property PayloadBody front() nothrow @nogc @system
-    {
-        static if (byAddr) scratch[0] = cast(ulong) &items[0];
-        else scratch[0] = cast(ulong) items[0];
-        return scratch[];
-    }
-    void popFront() nothrow @nogc { items = items[1 .. $]; }
-}
-
+// RootBodies and ChildBodies stay two plain structs. 421acf4 folded them
+// into one SlicePtrRange template (ChildBodies an alias, RootBodies through
+// `alias this`) with the same members; on actor_churn's six-consumer cells
+// that cost subset-whole 56%, private 11% and dtor 12% (5900XT, LDC 1.43
+// -O2), and the two structs back gave all of it back.
 private struct RootBodies
 {
-    SlicePtrRange!(Entry*) inner;
-    alias inner this;
+    Entry*[] entries;
     Batch* batch;
-    this(Entry*[] entries, Batch* b) nothrow @nogc { inner.items = entries; batch = b; }
+    ulong[1] scratch;
+    @property bool empty() const nothrow @nogc { return entries.length == 0; }
+    @property size_t length() const nothrow @nogc { return entries.length; }
     @property RootBodies save() nothrow @nogc { return this; }
-    bool prepareTableFrontN(size_t n) nothrow @nogc { batch.accepted = n; return true; }
+    @property PayloadBody front() nothrow @nogc @system
+    {
+        scratch[0] = cast(ulong) entries[0];
+        return scratch[];
+    }
+    void popFront() nothrow @nogc { entries = entries[1 .. $]; }
+    bool prepareTableFrontN(size_t n) nothrow @nogc
+    {
+        batch.accepted = n;
+        return true;
+    }
 }
 
 // ==== Section: PrivateRootPark ====
@@ -1805,7 +1805,20 @@ private:
     }
 }
 
-private alias ChildBodies = SlicePtrRange!(Entry, true);
+private struct ChildBodies
+{
+    Entry[] entries;
+    ulong[1] scratch;
+    @property bool empty() const nothrow @nogc { return entries.length == 0; }
+    @property size_t length() const nothrow @nogc { return entries.length; }
+    @property ChildBodies save() nothrow @nogc { return this; }
+    @property PayloadBody front() nothrow @nogc @system
+    {
+        scratch[0] = cast(ulong) &entries[0];
+        return scratch[];
+    }
+    void popFront() nothrow @nogc { entries = entries[1 .. $]; }
+}
 
 private struct SubsetBodies
 {
