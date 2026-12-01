@@ -334,6 +334,28 @@ long saturatingAdd(long a, long b) @nogc nothrow pure @safe
     return a + b;
 }
 
+/// Last grid point `<= now` (`epoch` if `now < epoch`) and the next strictly future point.
+/// The pool keeps no period since `expect` replaced `cadence`; this stays as
+/// a pure function for callers that keep their own grid (`omme.time` calls it).
+void cadenceGrid(long now, long epoch, long period, out long beat, out long next) @nogc nothrow pure
+{
+    if (period <= 0)
+    {
+        beat = now;
+        next = now;
+        return;
+    }
+    if (now < epoch)
+    {
+        beat = epoch;
+        next = epoch;
+        return;
+    }
+    immutable n = (now - epoch) / period;
+    beat = epoch + n * period;
+    next = beat + period;
+}
+
 /// What `pollRound` tells the worker loop. The loop keeps the two facts it
 /// needs on the productive path, "work was done since the last idle poll" and
 /// "tell me about the next work found", in locals, so a body call that finds

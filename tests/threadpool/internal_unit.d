@@ -159,6 +159,21 @@ unittest
 
 unittest
 {
+    long beat, next;
+    cadenceGrid(5, 0, 10, beat, next);
+    assert(beat == 0 && next == 10);
+    cadenceGrid(10, 0, 10, beat, next);
+    assert(beat == 10 && next == 20);
+    cadenceGrid(25, 0, 10, beat, next);
+    assert(beat == 20 && next == 30);
+    cadenceGrid(3, 10, 10, beat, next);
+    assert(beat == 10 && next == 10);
+    cadenceGrid(7, 0, 0, beat, next);
+    assert(beat == 7 && next == 7, "no period: now, twice");
+}
+
+unittest
+{
     // The window is [at - lead, at + hold).
     assert(readinessAt(0, expectNone, 15, 3) == Readiness.none);
     assert(readinessAt(84, 100, 15, 3) == Readiness.park);
