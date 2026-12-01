@@ -4,7 +4,7 @@ module group_host_live;
 
 import core.atomic : MemoryOrder, atomicExchange, atomicLoad, atomicOp, atomicStore;
 import core.thread : Thread;
-import core.time : Duration, MonoTime, msecs, seconds;
+import core.time : Duration, MonoTime, msecs, seconds, usecs;
 import std.algorithm.searching : canFind;
 import std.exception : enforce;
 import std.range : popFrontN, repeat;
@@ -710,6 +710,89 @@ void crossGroupStealLive()
         atomicLoad(host.farmOf(g0).Cf));
 }
 
+private ulong tStealRan; // jobs run on this thread
+private shared ulong stealKeepJobs, stealKeepTrue, stealKeepEmptyTrue, stealKeepFalse;
+
+private void stealKeepJob(ulong) @nogc nothrow @system
+{
+    ++tStealRan;
+    atomicOp!"+="(stealKeepJobs, 1UL);
+}
+
+private bool stealKeepBody(WorkerSelf* self) @nogc nothrow
+{
+    if (!tGroupSubscribed)
+    {
+        if (tGroupView.subscribe(home!GroupSlot().farm) < 0) fatal("stealKeepBody subscribe");
+        tGroupSubscribed = true;
+    }
+    if (tGroupView.consumeNext()) return true;
+    immutable before = tStealRan;
+    immutable stole = stealRemoteFarm(self);
+    if (stole)
+    {
+        atomicOp!"+="(stealKeepTrue, 1UL);
+        if (tStealRan == before) atomicOp!"+="(stealKeepEmptyTrue, 1UL);
+    }
+    else
+        atomicOp!"+="(stealKeepFalse, 1UL);
+    return stole;
+}
+
+/// A thief reports progress only when it ran work. Group 0's own workers keep
+/// up with a table every few microseconds, so most tables a thief meets are
+/// already claimed; stepping past them is not progress. Counting it as
+/// progress kept every thief out of its park (on the 5900XT, 486,426 of
+/// 542,538 `true` returns in 3 s ran nothing and the other group's workers
+/// used 39% of their CPUs, against 3%).
+void crossGroupStealProgress()
+{
+    GroupHostOptions o;
+    o.groups = HostGroups.all();
+    o.farmPerGroup = true;
+    o.allowCrossGroupSteal = true;
+    o.idleTimeout = 1.msecs;
+    o.farm.ringMiB = 4;
+    auto host = new GroupHost(o, &stealKeepBody, &groupStopHook);
+    scope (exit) host.close();
+    if (host.groups.length < 2)
+    {
+        writeln("PASS crossGroupSteal progress: single group, nothing to steal");
+        return;
+    }
+    immutable g0 = host.groups[0];
+    foreach (c; [&stealKeepJobs, &stealKeepTrue, &stealKeepEmptyTrue, &stealKeepFalse])
+        atomicStore(*c, 0UL);
+    ulong written;
+    auto next = MonoTime.currTime;
+    immutable end = next + 300.msecs;
+    while (MonoTime.currTime < end)
+    {
+        auto jobs = payloadRange!stealKeepJob(repeat(0UL, 16));
+        ulong left = 16;
+        while (left)
+        {
+            immutable w = host.farmOf(g0).write(jobs, host.token(g0));
+            if (w == 0) { host.wakeOnePrefer(g0); Thread.yield(); continue; }
+            jobs.popFrontN(cast(size_t) w);
+            left -= w;
+        }
+        written += 16;
+        host.wakeOnePrefer(g0);
+        next += 5.usecs;
+        while (MonoTime.currTime < next) {}
+    }
+    auto deadline = MonoTime.currTime + 10.seconds;
+    while (atomicLoad(stealKeepJobs) < written && MonoTime.currTime < deadline)
+        Thread.sleep(1.msecs);
+    enforce(atomicLoad(stealKeepJobs) == written, "every job ran once");
+    enforce(atomicLoad(stealKeepTrue) + atomicLoad(stealKeepFalse) > 0, "the thieves looked");
+    enforce(atomicLoad(stealKeepEmptyTrue) == 0,
+        "stealRemoteFarm returned true for a visit that ran no job");
+    writeln("PASS crossGroupSteal progress: ", written, " jobs; thieves ran work on ",
+        atomicLoad(stealKeepTrue), " visits and found none on ", atomicLoad(stealKeepFalse));
+}
+
 void runGroupHostTests()
 {
     groupHostPerGroup();
@@ -721,4 +804,5 @@ void runGroupHostTests()
     rejectedPoolShutdown();
     workerOsThreadIds();
     crossGroupStealLive();
+    crossGroupStealProgress();
 }

@@ -199,7 +199,9 @@ private bool groupRawBody(WorkerSelf* self) @nogc nothrow
 /// enabled and the calling worker's home Farm is empty. Uses a pinless write-tail
 /// hint before temporarily subscribing with `subscribeOnce`, drains while the
 /// home Farm stays quiet, and unsubscribes unconditionally before returning so
-/// no remote Farm is ever pinned during home work or parking.
+/// no remote Farm is ever pinned during home work or parking. True only when
+/// this call ran work from a remote Farm; a visit that found every table
+/// already claimed moves on to the next group and, if none has work, is false.
 ///
 /// Called automatically by `FarmHost` and managed host-consumed `GroupHost`
 /// loops; custom consuming `WorkerBody` attachments may call it after their
@@ -240,12 +242,10 @@ bool stealRemoteFarm(WorkerSelf* self = null) @nogc nothrow
             continue;
         scope (exit) view.unsubscribe();
 
-        bool stole;
         for (;;)
         {
             if (view.consumeNext())
             {
-                stole = true;
                 if (homeFarm !is null && atomicLoad!(MemoryOrder.raw)(homeFarm.Wt) != homeWt)
                     break;
                 if (atomicLoad!(MemoryOrder.acq)(gRunFlag) == 0)
@@ -258,7 +258,11 @@ bool stealRemoteFarm(WorkerSelf* self = null) @nogc nothrow
             break;
         }
         tStealNext = cast(uint)((idx + 1) % n);
-        if (stole) return true;
+        // consumeNext is also true for a table the view only stepped past
+        // (complete, or every run claimed by that group's own workers): a
+        // visit that claimed nothing is not progress, or a thief would never
+        // park while another group publishes work its own workers keep up with.
+        if (view.claimedRuns != 0) return true;
         if (homeFarm !is null && atomicLoad!(MemoryOrder.raw)(homeFarm.Wt) != homeWt)
             return false;
     }

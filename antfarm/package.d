@@ -2170,6 +2170,14 @@ struct ConsumerView
         ulong oldSweepTables;
     }
 
+    /// Runs of payloads this view has claimed (and so executed) since it
+    /// was declared: one per chunk claim, in its own shard or another's.
+    /// `consumeNext` also returns true for a table it only steps past
+    /// (already complete or fully claimed by others), so this is the way to
+    /// tell a visit that ran work from one that only advanced. Never reset
+    /// by `unsubscribe`; compare before and after.
+    ulong claimedRuns;
+
     /// Internal: oldest-prefix release counter. With -d-version=SdCheckEveryN,
     /// tryReleaseOldest() runs every SD_CHECK_EVERY_N table advances
     /// instead of after every table. Default N = 1 (eager).
@@ -2843,6 +2851,7 @@ private:
             }
             // Spec 7a.
             ++ownClaims;
+            ++claimedRuns;
             if (x == 0)
                 firstClaimant = true;
             immutable runstart = shstart + x * table.chunk;
