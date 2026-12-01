@@ -96,7 +96,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'layout oracle compilation failed' }
         $binary = Join-Path $outDir "uv_test_mimalloc_secure_$Compiler.exe"
         $dArgs = @('-g', '-i', '-I.', '-Ithreadpool/source', '-Iant_fibers/source', '-Iant_uv/source',
-            '-Iforkjoin/source', '-mscrtlib=libcmt', ($v + 'AntfarmMimallocV3'), ($v + 'AntfarmMimallocSecure'),
+            '-Iforkjoin/source', '-Itests/ant_uv', '-mscrtlib=libcmt', ($v + 'AntfarmMimallocV3'), ($v + 'AntfarmMimallocSecure'),
             'tests/ant_uv/uv_test.d', $layout, $fastLib, $secureLib, $uvLib,
             "-of=$binary", ('-od=' + (Join-Path $outDir "obj-uv-$Compiler")))
         & $Compiler @dArgs
