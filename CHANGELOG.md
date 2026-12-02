@@ -223,7 +223,12 @@ functional check on one LLC group.
   unstaffed stays free. A masked `pin` already takes that CPU and is
   unchanged, as are `unchanged` and an explicit `callerProcessor`. Two
   groups of eight: six home workers and seven in the other group, the
-  count a masked `pin` gives. Not in the C ABI.
+  count a masked `pin` gives. Not in the C ABI. Started live on the
+  5900XT with `HostGroups.all(1)`: `GroupHost` and `FarmHost` each ran 7+7
+  workers under `confine` and 7 in group 0 with 6 at home with
+  `callerCounted`, the caller confined to the home group's 16 CPUs either
+  way; under `pin`, and with an explicit `callerProcessor`, 7+6 with or
+  without it; the caller's affinity was restored on close.
 - threadpool: opt-in cross-group stealing, `allowCrossGroupSteal` on
   `GroupHostOptions` and `FarmHostOptions` (needs `farmPerGroup`). A worker
   whose own Farm is empty subscribes to another group's Farm whose write
@@ -269,8 +274,14 @@ functional check on one LLC group.
   it read before `unsubscribe` (which clears it) and keeps its shard hint
   without advancing `Reqs_c`; it still counts against the view cap
   (`SUBSCRIBE_FULL`). `IDc` is only a targeting hint that moves as the view
-  walks, so two views with the same value stay correct, only less spread.
-  Nothing in the library passes one yet. Measured level against `7ff8b86`
+  walks, so two views with the same value stay correct, only less spread:
+  each pin records its leaf (`ltiRing`) and its release reads that record,
+  never `IDc`, and the `feedback` and `adopt` nudges already make views'
+  values meet. On the 5900XT, 8 to 24 views resubscribing every 4 to 1,000
+  consume calls with one shared `preferredId`, while a producer wrote
+  one-word jobs (51 M to 360 M resubscribes in 5 s), ran every job exactly
+  once and left the Farm quiescent with `Reqs_c` at 0, also under TSan
+  (no reports). Nothing in the library passes one yet. Measured level against `7ff8b86`
   on the 5900XT: the perf gate's 51 actor_churn cells (default path at 0
   and 6 consumers, host path at 6) within ±1.9%; payload peak -1.6%;
   `dual` 311.5 against 313.9 Mpps over 12 interleaved rounds, each side
