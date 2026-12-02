@@ -7,6 +7,8 @@ authors:
     given-names: Nathan
 repository-code: "https://github.com/nriddick/antfarm"
 license: MIT
+version: "2.2.2"
+date-released: "2026-12-02"
 abstract: >-
   Ant Farm is a fixed-memory M:N job distributor based on an original
   combination of techniques on a ring buffer, and a concurrency framework

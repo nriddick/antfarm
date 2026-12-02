@@ -1,6 +1,6 @@
 # Onboarding to C ABI 2
 
-Status: in progress on `2.2.x`. This page is the C programmer's onboarding
+Status: shipped in `2.2.2`. This page is the C programmer's onboarding
 guide for the shipped ABI 2 surface ([c-abi-2.md](c-abi-2.md)): `antfarm.h`,
 `antfarm_actors.h`, `antfarm_private.h`, `antfarm_runtime.h`,
 `antfarm_forkjoin.h`, `antfarm_groups.h`, and `antfarm_api.h` are built,

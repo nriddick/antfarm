@@ -1,8 +1,9 @@
 # C ABI 2
 
-Status: in progress on `2.2.1-progress`. Of section 4, the antfarm.h,
-actors, runtime and groups rows and the table are built, tested and
-locked (2026-11-04); Fibers and the loop remain proposals. This page
+Status: shipped in `2.2.2`. Of section 4, the `antfarm.h`, actors, private
+roots, runtime, fork-join, and groups rows and the generated `antfarm_api.h`
+module table are built, tested, and locked; Fibers and the event loop remain
+proposals. This page
 coalesces two things into one versioned surface: the review of what
 [ABI 1](c-abi.md) covers against the D API index, and the
 [Fiber sketch](fiber-c-abi.md). It was written as the design before
@@ -158,7 +159,7 @@ enum { AF_FEATURE_RUNTIME = 1u << 0, AF_FEATURE_IO_URING = 1u << 1,
        AF_FEATURE_MIMALLOC = 1u << 2, AF_FEATURE_TSAN = 1u << 3 };
 typedef struct af_build_info {
     uint32_t struct_size, abi_version;   /* in: the caller's layout */
-    const char *library_version;         /* borrowed, static: "2.2.2-dev" */
+    const char *library_version;         /* borrowed, static: "2.2.2" */
     const char *compiler;                /* "ldc2 1.42.0" or "dmd 2.112.1" */
     uint32_t features, reserved;
 } af_build_info;

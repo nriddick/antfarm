@@ -5,14 +5,25 @@ Older release notes are in [docs/releases/](docs/releases/):
 [1.9.x](docs/releases/1.9.md), [1.8.x](docs/releases/1.8.md), and
 [1.7 and earlier](docs/releases/1.7-and-earlier.md).
 
-## 2.2.2 development
+## 2.2.2 — 2026-12-02
+
+First tagged release since `2.1.1`, incorporating the `2.2.0` and `2.2.1`
+development checkpoints below (`antfarm.ring`, `ant_uv` with io_uring file
+operations, UDP sockets, TCP streams, and the `@safe` surface; C ABI 2 with
+version-negotiated option structs and the generated `af_api` module table).
+In `2.2.2` itself: the mimalloc pin moves to v3.7.0 with an optional second
+`MI_SECURE=CHECKED` instance (`antfarm.secure_allocation`) for `ant_uv`
+network memory; the threadpool changes incompatibly to cache-grouped
+interchangeable workers (`WorkerPlacement`, P/E axis removed, `expect` +
+precise parks replacing `cadence`, `perfRank`, worker OS TIDs,
+`HostGroups.all(home)`, `callerCounted`, opt-in cross-group stealing);
+`ConsumerView.subscribe` accepts an optional `preferredId`; C ABI 2 adds
+`af_view_claimed_runs`, runtime-free `--shared` core libraries, pkg-config /
+CMake / native link metadata, pre-C11 MSVC layout assertions, and diagnostic
+C++ exceptions; the large test suites are split by subject alongside a
+7-pillar `fast_perf.py` smoke runner; and root `CITATION.cff` is added.
 
 Opened 2026-11-20 on `2.2.2-progress`, from `2.2.1-progress` at `7c39b60`.
-The series moves the allocator pin to mimalloc v3.7.0 and adds an optional
-second, secure mimalloc instance for memory that holds network bytes. It
-also changes the threadpool's API incompatibly: workers belong to a cache
-group and are no longer pinned by default, the P/E class axis is gone, and
-`expect` replaces `cadence`.
 
 - mimalloc: the `third_party/mimalloc` pin moves from v3.5.3 to v3.7.0
   (`1ed67b51`). Every build path, the actor suite's `mi_version()`
@@ -298,7 +309,7 @@ functional check on one LLC group.
   carries the C diagnostic and OS error, and `consumer::make` subscribes in
   one call. `af_group_options.host` must leave `group_mode`, `group_index`
   and `farm_per_group` at zero (`AF_INVALID`; they were ignored, and only
-  ABI 2 hosts carry them). `af_build_info` reports `2.2.2-dev`. On the
+  ABI 2 hosts carry them). `af_build_info` reports `2.2.2` (`2.2.2-dev` during development). On the
   5900XT: the export audit failed under DMD, whose `-lib` builds define
   each function weak; the audit accepts weak definitions now. pkg-config,
   the summary's `cc` and D-driver lines and CMake (`CMAKE_PREFIX_PATH` or

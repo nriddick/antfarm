@@ -9,8 +9,8 @@ import core.stdc.string : memcpy;
 enum uint AF_ABI_VERSION = 2, AF_ABI_VERSION_MIN = 1;
 enum uint AF_COST_AUTO = uint.max;
 enum uint AF_FEATURE_RUNTIME = 1, AF_FEATURE_IO_URING = 2, AF_FEATURE_MIMALLOC = 4, AF_FEATURE_TSAN = 8;
-/// What af_build_info reports; the CHANGELOG's development series.
-enum string AF_LIBRARY_VERSION = "2.2.2-dev";
+/// What af_build_info reports.
+enum string AF_LIBRARY_VERSION = "2.2.2";
 enum uint AF_OK = 0, AF_INVALID = 1, AF_FULL = 2, AF_RETRY = 3,
     AF_ALLOCATION_FAILED = 4, AF_SYSTEM_ERROR = 5, AF_BUSY = 6, AF_RUNTIME_ERROR = 7;
 /// ABI 2 accepts every option layout from ABI 1 on; the structure's own

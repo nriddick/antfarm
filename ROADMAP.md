@@ -6,16 +6,22 @@ Windows validation is separate and is not part of the local gate.
 
 ## Next
 
+- **Fibers across the C ABI (`antfarm_fibers.h` + `af_api.fibers`).**
+  Sketched in [docs/design/fiber-c-abi.md](docs/design/fiber-c-abi.md) from
+  the module-reload boundary: C callbacks on the resident's domain,
+  status-returning waits with sticky `AF_FIBER_CANCELLED`, 16-byte
+  generation-checked handles, module reload tags, and two minimal C hosts
+  for testing. Additive inside ABI 2 (`af_api.fibers` is already reserved).
+- Gather production usage of the [C ABI](docs/design/c-abi.md) core, public
+  actors, waves, private root/child exports, optional non-Fiber host, and
+  `--shared` runtime-free core before promoting them (or freezing the new
+  2.2.2 threadpool/ring options into the C ABI).
 - Revisit table spacing and actor-churn performance in a dedicated
   optimization session: the 1.9 review kept the compact five-word layout, a
   diagnostic with three padding words on index-free tables recovered serial
   private-root throughput, and the serial `private` case still measured
   -14.1% against 1.8.2 on the laptop. The records are in the 1.9.1 CHANGELOG
   entry.
-- Gather production usage of the [C ABI](docs/design/c-abi.md) core, public
-  actors, waves, private root/child exports and the optional non-Fiber host
-  before promoting them; shared-library packaging and language adapters can
-  follow the static distributions.
 - Continue public-actor tuning from the fused retirement and occupancy path.
   The [lifecycle optimization record](docs/performance/archive-2026-10-20.md#public-actor-lifecycle-optimization-190-progress)
   compares both the value-owner baseline and the pre-refresh implementation,
@@ -29,6 +35,9 @@ Windows validation is separate and is not part of the local gate.
   The [Part 5 follow-up](docs/performance/archive-2026-10-20.md#public-actor-part-5-follow-up-190-progress)
   records release-store retirement, the bounded reservation walk and the
   remaining serial-private/historical-inbox measurement uncertainty.
+- Upstream libuv pin: move `scripts/build-libuv.py` off the fork commit behind
+  [libuv pull request #5409](https://github.com/libuv/libuv/pull/5409)
+  (issue #5408, SQPOLL wakeup fence) once a libuv release carries it.
 
 ## 2.0.0 status
 
@@ -142,72 +151,38 @@ Shipped:
 - The Farm test suites are condensed and strengthened, and the interim
   design reports live in git history rather than the tree.
 
-## 2.2.0 — in progress
+## 2.2.2 — released 2026-12-02
 
-Opened 2026-10-30 on `2.2.0-progress`. The series' feature is an event loop
-beside the worker pool, designed in
-[docs/design/event-loop.md](docs/design/event-loop.md): Ant Farm supplies a
-bounded 64-byte element ring in the core and an optional subpackage that
-owns one libuv loop thread per application, placed on a CPU the
-application keeps out of the worker set; the pool is unchanged and
-applications own what a request means.
+First tagged release since `2.1.1`, collecting the `2.2.0`, `2.2.1`, and
+`2.2.2` development checkpoints (see [CHANGELOG.md](CHANGELOG.md)):
 
-Implemented on the branch (see the CHANGELOG's 2.2.0 section):
-
-- `antfarm.ring`: the slot ring, with a provisional interface, an exact
-  drained test after `close`, its tests under LDC, DMD and TSan, and the
-  `slot_ring` harness re-run with the request layout. The Element Farm
-  prototype stays on `exp/slot-ring` as a later channel kind, not a drop-in.
-- `ant_uv`: the hand-declared libuv binding, `UvLoop` with its request and
-  control rings, credits, cancellation, the completion sink, a three-phase
-  close with abandonment, direct placement of libuv's auxiliary threads,
-  `UvFibers` and `submitAndWait`. Optional; `make check` builds the pinned
-  libuv and skips it only when that fails. `readFile` is one pool job, and `UvLoopOptions.ioUring` puts the
-  other file operations on io_uring, after a comparison with SDL3's AsyncIO
-  ([record](docs/performance/file-loading-sdl3-2026-11-02.md)).
-
-The round-trip latency is measured, `make check` passes with the new
-lanes, and the native Windows matrix passes with a pinned libuv build
-(`scripts/build-libuv.py`) and the `ring` and `ant_uv` lanes. `reservedProcessors`
-was dropped: `pool.processors` already keeps the loop's CPU out of the
-worker set.
-
-Open upstream: libuv's io_uring submit path lacks the full fence that the
-SQPOLL wakeup protocol needs, so a loop with `ioUring` could lose a
-request. [libuv pull request #5409](https://github.com/libuv/libuv/pull/5409)
-(issue #5408) carries the fence, and the pinned libuv is the fork branch
-behind it, `v1.x` plus that commit (`scripts/build-libuv.py`). An earlier
-pull request with the same fence, #4921, was closed in 2025 over older
-kernels' barriers, so the discussion may return. Move the pin to a release
-archive once a release carries the fix.
-
-- 2.2.0 (on `2.2.0-progress`) delivered the UDP sockets designed in
-  [the event loop design's section 9](docs/design/event-loop.md#9-221-udp-sockets)
-  from the first consumer's netcode. 2.2.1 added the `@safe` surface over
-  the sockets and the Fiber waits
-  ([section 9.12](docs/design/event-loop.md#912-the-safe-surface-and-its-trusted-contract))
-  and TCP streams in that shape
-  ([section 10](docs/design/event-loop.md#10-221-tcp-streams)); pipes and
-  process spawn follow as the consumer needs them.
-- 2.2.1: Fibers across the C ABI, sketched in
-  [docs/design/fiber-c-abi.md](docs/design/fiber-c-abi.md) from the first
-  consumer's module boundary: bodies as C callbacks on the resident's
-  domain, status-returning waits with sticky cancellation, 16-byte value
-  handles, a tag that lets the resident cancel and count a module's
-  Fibers before a reload, and two C hosts for the test suite. The
-  surface is proposed, not built; the page's section 9 lists what is
-  open.
-- 2.2.x: C ABI 2, mocked up in [docs/design/c-abi-2.md](docs/design/c-abi-2.md)
-  with its [onboarding guide](docs/design/c-abi-2-onboarding.md): the
-  coverage review of ABI 1 against the D surface and the Fiber sketch
-  coalesced into one versioned surface. Option structures that negotiate
-  their version, the plain host brought level with the D host
-  (attachments, a timed wait, transferred parks, Fibers, resolve), one
-  generated function table for modules, a D `Error` aborting at every
-  export, build info, cost hints, GC control and the queries C lacked.
-  The antfarm.h, actors, runtime and groups rows and the generated module
-  table are built, tested and locked (2026-11-04); Fibers and the loop
-  remain proposals. The page's section 7 lists what is open.
+- **`antfarm.ring` and `ant_uv`:** bounded 64-byte slot ring (provisional
+  interface) and optional libuv event-loop subpackage (`UvLoop`, io_uring
+  file operations, `readFile`, UDP sockets, TCP streams, `@safe` inbox/outbox
+  surface, `UvFibers` + `submitAndWait`, three-phase close). Pipes and
+  process spawn remain deferred until needed.
+- **mimalloc v3.7.0 and optional secure allocator:** pinned mimalloc updated
+  to v3.7.0, plus `antfarm.secure_allocation` (`mimalloc-v3-secure`,
+  `MI_SECURE=CHECKED` + `MI_SECURE_NO_STATIC_GUARD`, renamed `afsec_`) for
+  `ant_uv` network memory and libuv allocations on Linux and Windows.
+- **Threadpool 2.2 redesign (breaking):** cache-grouped interchangeable
+  workers (`WorkerPlacement`: `free`, `group`, `pin`, `automatic`), P/E class
+  axis removed, `Selection.expect`/`expectNothing` and precise timed parks
+  replacing `cadence`, `perfRank`, worker OS thread IDs,
+  `HostGroups.all(home)`, opt-in `callerCounted`, and opt-in cross-group
+  stealing. `ConsumerView.subscribe`/`subscribeOnce` accept an optional
+  `preferredId`.
+- **C ABI 2:** version-negotiated option structs, `af_host_wait_until`,
+  attachments, `af_build_info`, `AF_COST_AUTO`, `af_view_claimed_runs`, GC
+  controls, the generated `af_api` module table, `--shared` runtime-free core
+  libraries (`libantfarm_core.so` / `antfarm_core.dll`), pkg-config / CMake /
+  native link metadata, pre-C11 MSVC layout assertions, and diagnostic C++
+  exceptions (`antfarm::consumer::make`, `error::from_last`). Fibers and
+  `ant_uv` C exports remain proposals in `## Next`.
+- **Validation and hygiene:** large test suites split by subject, 7-pillar
+  `fast_perf.py` smoke runner, root [CITATION.cff](CITATION.cff), 100% API
+  doc coverage (`check-api-docs.py`), and green gates on both Linux (Ryzen 9
+  5900XT) and Windows x64 (LDC + DMD).
 
 ## Later
 

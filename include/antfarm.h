@@ -103,7 +103,7 @@ uint32_t af_abi_version(void);
 enum { AF_FEATURE_RUNTIME = 1u, AF_FEATURE_IO_URING = 2u, AF_FEATURE_MIMALLOC = 4u, AF_FEATURE_TSAN = 8u };
 typedef struct af_build_info {
     uint32_t struct_size, abi_version;   /* in: the caller's layout */
-    const char *library_version;         /* borrowed, static, NUL-terminated: "2.2.2-dev" */
+    const char *library_version;         /* borrowed, static, NUL-terminated: "2.2.2" */
     const char *compiler;                /* borrowed, static: D vendor and front-end version */
     uint32_t features, reserved;
 } af_build_info;
