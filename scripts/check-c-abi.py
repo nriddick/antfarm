@@ -99,8 +99,10 @@ def audit_shared_core(shared_lib, build):
                     exported.add(parts[3])
     else:
         output = subprocess.check_output(["nm", "-D", "--defined-only", str(shared_lib)], text=True)
+        # DMD emits each extern(C) function of a -lib build as a weak definition
+        # (W); the dynamic linker binds a weak export like a strong one.
         exported = {line.split()[-1] for line in output.splitlines()
-                    if len(line.split()) >= 3 and line.split()[-2] in ("T", "D", "R", "B")}
+                    if len(line.split()) >= 3 and line.split()[-2] in ("T", "D", "R", "B", "W", "V")}
     if exported != expected:
         raise RuntimeError(f"shared core export mismatch: missing={expected - exported}, "
                            f"extra={exported - expected}")
