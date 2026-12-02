@@ -38,9 +38,11 @@ enum WorkerIdle : ubyte
 enum CallerPlacement : ubyte
 {
     /// Restrict the caller's affinity to the home group's online, in-scope
-    /// CPUs, SMT siblings included. The caller is then one more thread in
-    /// the group; the CPU the automatic worker count leaves unstaffed is
-    /// what it runs on. Restored by close.
+    /// CPUs, SMT siblings included. By default the caller runs on the CPU the
+    /// automatic worker count leaves unstaffed; set `callerCounted` to count
+    /// the caller against the home group's automatic worker budget instead,
+    /// leaving that unstaffed CPU free for the OS and other threads. Restored
+    /// by close.
     confine,
     /// Pin the caller to one CPU. Under `WorkerPlacement.group` or `pin`
     /// that is the home set's last CPU, taken out of the set; a set of one
@@ -213,6 +215,7 @@ package(threadpool) struct HostCoreOptions
     bool farmPerGroup = false;
     bool allowCrossGroupSteal = false;
     CallerPlacement caller = CallerPlacement.confine;
+    bool callerCounted = false;
     bool callerConsumes = false;
     WorkerIdle idle = WorkerIdle.park;
     Duration idleTimeout = 1.msecs;
@@ -392,7 +395,13 @@ package(threadpool) HostPlan planHost(ref const TopologySnapshot snap, const Hos
         if (options.workers == autoWorkers)
         {
             foreach (g; groups)
-                takes ~= GroupTake(g, autoWorkersOf(sizeOf(g)));
+            {
+                auto n = autoWorkersOf(sizeOf(g));
+                if (g == home && options.callerCounted && options.caller != CallerPlacement.unchanged
+                    && removed.length == 0 && n > 1)
+                    n--;
+                takes ~= GroupTake(g, n);
+            }
         }
         else if (options.workers > available)
             problems ~= format("%s workers requested but group%s %s ha%s %s accepted CPU%s; "

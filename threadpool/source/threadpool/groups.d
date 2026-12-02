@@ -113,6 +113,13 @@ struct GroupHostOptions
     HostGroups groups;
     /// Caller placement; `callerProcessor` overrides it with one exact CPU.
     CallerPlacement caller = CallerPlacement.confine;
+    /// Count the calling thread against the home group's automatic worker
+    /// budget (`workers == autoWorkers`), spawning one fewer home worker
+    /// (clamped to at least 1) so the group's unstaffed CPU stays free for
+    /// other threads. No-op under `CallerPlacement.unchanged`, an explicit
+    /// `callerProcessor`, or a masked `CallerPlacement.pin` (which already
+    /// removes a CPU from the home set).
+    bool callerCounted = false;
     /// Pin the caller to this processor and keep it out of the worker set.
     /// `ProcessorId(ushort.max, ushort.max)` leaves placement to `caller`.
     ProcessorId callerProcessor = ProcessorId(ushort.max, ushort.max);
@@ -620,6 +627,7 @@ private:
         m.allowCrossGroupSteal = o.allowCrossGroupSteal;
         immutable explicitCaller = o.callerProcessor.lp != ushort.max;
         m.caller = explicitCaller ? CallerPlacement.unchanged : o.caller;
+        m.callerCounted = o.callerCounted;
         m.callerConsumes = o.callerConsumes;
         m.idle = o.idle;
         m.idleTimeout = o.idleTimeout;

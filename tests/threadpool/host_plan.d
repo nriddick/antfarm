@@ -482,3 +482,46 @@ unittest
     probs = problemsOf(snap, tooMany);
     assert(probs.any!(p => p.canFind("exceed the Farm's")));
 }
+
+unittest
+{
+    // 20: callerCounted subtracts 1 automatic home worker under confine
+    // (clamped to >= 1), without double-subtracting under masked pin or
+    // affecting unchanged / explicit worker counts.
+    auto snap = f1();
+    FarmHostOptions opt;
+    opt.groups = HostGroups.all(1);
+    opt.farmPerGroup = true;
+    opt.caller = CallerPlacement.confine;
+    opt.callerCounted = true;
+    auto plan = planOf(snap, opt);
+    assert(plan.resolution.workerCountIn(1) == 6, "home group spawns 1 fewer worker");
+    assert(plan.resolution.workerCountIn(0) == 7, "other group unchanged");
+    assert(plan.workers == 13);
+    assert(plan.resolution.processorsIn(1).length == 8, "home worker mask keeps all 8 CPUs");
+
+    // Masked pin already removes 1 CPU from homeSet -> never double-subtracts.
+    opt.caller = CallerPlacement.pin;
+    plan = planOf(snap, opt);
+    assert(plan.resolution.workerCountIn(1) == 6 && plan.resolution.workerCountIn(0) == 7);
+
+    // Unchanged caller is not placed in the home group -> no-op.
+    opt.caller = CallerPlacement.unchanged;
+    plan = planOf(snap, opt);
+    assert(plan.resolution.workerCountIn(1) == 7 && plan.resolution.workerCountIn(0) == 7);
+
+    // Single-group unconfined host: clamp to >= 1 on 1 CPU; 2 CPUs -> 1 worker.
+    FarmHostOptions small;
+    small.caller = CallerPlacement.confine;
+    small.callerCounted = true;
+    auto g1 = oneGroup(1);
+    auto g2 = oneGroup(2);
+    auto g8 = oneGroup(8);
+    assert(planOf(g1, small).workers == 1);
+    auto p2 = planOf(g2, small);
+    assert(p2.workers == 1 && !p2.callerSharesWorkerCpu);
+    assert(planOf(g8, small).workers == 6);
+    // Unconfined pin (removed.length == 0) also counts the caller once.
+    small.caller = CallerPlacement.pin;
+    assert(planOf(g8, small).workers == 6);
+}

@@ -62,6 +62,12 @@ struct FarmHostOptions
     bool allowCrossGroupSteal = false;
     /// Effective only with workers; `unchanged` when `workers == 0`.
     CallerPlacement caller = CallerPlacement.confine;
+    /// Count the calling thread against the home group's automatic worker
+    /// budget (`workers == autoWorkers`), spawning one fewer home worker
+    /// (clamped to at least 1) so the group's unstaffed CPU stays free for
+    /// other threads. No-op under `CallerPlacement.unchanged` or a masked
+    /// `CallerPlacement.pin` (which already removes a CPU from the home set).
+    bool callerCounted = false;
     /// The caller also owns a ConsumerView and consumes once per `step()`.
     /// Forced true when `workers == 0`.
     bool callerConsumes = false;
@@ -1050,6 +1056,7 @@ private:
         go.workers = options.workers;
         go.groups = options.groups;
         go.caller = options.caller;
+        go.callerCounted = options.callerCounted;
         go.callerConsumes = options.callerConsumes;
         go.idle = options.idle;
         go.idleTimeout = options.idleTimeout;
@@ -1193,6 +1200,7 @@ package(threadpool) HostPlan planHost(ref const TopologySnapshot snap, const Far
     core.farmPerGroup = options.farmPerGroup;
     core.allowCrossGroupSteal = options.allowCrossGroupSteal;
     core.caller = options.caller;
+    core.callerCounted = options.callerCounted;
     core.callerConsumes = options.callerConsumes;
     core.idle = options.idle;
     core.idleTimeout = options.idleTimeout;

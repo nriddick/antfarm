@@ -108,7 +108,10 @@ The defaults are:
 - **Caller confined** (`CallerPlacement.confine`). The constructing thread's
   affinity is restricted to the home group's CPUs, SMT siblings included: it
   is one more thread in the group, and the CPU the automatic count leaves
-  unstaffed is what it runs on. `close()` and `abandon()` restore the
+  unstaffed is what it runs on. Set `callerCounted = true` when the calling
+  thread is busy and should count against the home group's automatic worker
+  budget (spawning one fewer home worker, leaving the unstaffed CPU free for
+  the OS and other threads). `close()` and `abandon()` restore the
   previous affinity. Threads the caller creates meanwhile inherit the
   confined mask on Linux; the pool's own workers do not.
   `CallerPlacement.pin` uses one CPU instead: the home set's last, taken out
