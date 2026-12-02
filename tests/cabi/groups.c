@@ -91,6 +91,8 @@ int main(void) {
     o.worker_tokens=2; CHECK(af_group_resolve(&o,NULL,0,&count)==AF_INVALID);
     af_group_options_default(&o); o.caller_processor.reserved=1; CHECK(af_group_resolve(&o,NULL,0,&count)==AF_INVALID);
     af_group_options_default(&o); o.reserved3=1; CHECK(af_group_resolve(&o,NULL,0,&count)==AF_INVALID);
+    af_group_options_default(&o); o.host.group_mode=AF_GROUP_ALL; CHECK(af_group_resolve(&o,NULL,0,&count)==AF_INVALID);
+    af_group_options_default(&o); o.host.farm_per_group=1; CHECK(af_group_resolve(&o,NULL,0,&count)==AF_INVALID);
     af_group_options_default(&o); o.host.abi_version=1; CHECK(af_group_resolve(&o,NULL,0,&count)==AF_INVALID); /* an ABI 2 group carries an ABI 2 host */
     af1_group_options image; af1_group_options_default(&image); image.host.workers=0;
     ok(af_group_resolve((const af_group_options *)&image,NULL,0,&count)); CHECK(count==0);

@@ -158,7 +158,7 @@ enum { AF_FEATURE_RUNTIME = 1u << 0, AF_FEATURE_IO_URING = 1u << 1,
        AF_FEATURE_MIMALLOC = 1u << 2, AF_FEATURE_TSAN = 1u << 3 };
 typedef struct af_build_info {
     uint32_t struct_size, abi_version;   /* in: the caller's layout */
-    const char *library_version;         /* borrowed, static: "2.2.1-dev" */
+    const char *library_version;         /* borrowed, static: "2.2.2-dev" */
     const char *compiler;                /* "ldc2 1.42.0" or "dmd 2.112.1" */
     uint32_t features, reserved;
 } af_build_info;
@@ -167,6 +167,7 @@ af_status af_build_info_get(af_build_info *);
 uint32_t af_cost_for_chunk(uint32_t chunk);
 uint32_t af_root_cost_hint(size_t count, uint64_t consumers, uint32_t small_threshold);
 uint32_t af_used_large_pages(const af_farm *);
+uint64_t af_view_claimed_runs(const af_view *);
 ```
 
 `af_options` keeps its ABI 1 layout; `abi_version` 2 with the same size

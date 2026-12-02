@@ -75,6 +75,9 @@ private uint options(const(af_group_options)* supplied, out GroupHostOptions opt
         if (auto s = hostOptionsFrom(&o.host, h)) return s;
     }
     else return setError(AF_INVALID, "invalid group options size or version");
+    if (h.group_mode != 0 || h.group_index != 0 || h.farm_per_group != 0)
+        return setError(AF_INVALID,
+            "set group_mode, group_index and farm_per_group on af_group_options, not af_group_options.host");
     if (o.reserved || o.reserved2 || o.reserved3 || o.farm_per_group > 1 || o.group_mode > 2 ||
         o.group_index >= ushort.max || (o.group_mode != 2 && o.group_index != 0) ||
         o.worker_tokens > 1 || o.caller_processor.reserved)

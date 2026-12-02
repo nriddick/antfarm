@@ -191,14 +191,9 @@ af_status af_druntime_gc_disable(void);
    not throw/longjmp. */
 #ifdef __cplusplus
 }
-static_assert(sizeof(af_host_options) == 120 && alignof(af_host_options) == 8 &&
-              offsetof(af_host_options, idle_timeout_ns) == 24 &&
-              offsetof(af_host_options, wait_timeout_ns) == 88, "host options layout");
-static_assert(sizeof(af_attachment) == 56 && offsetof(af_attachment, context) == 40, "attachment layout");
-#else
-_Static_assert(sizeof(af_host_options) == 120 && _Alignof(af_host_options) == 8 &&
-               offsetof(af_host_options, idle_timeout_ns) == 24 &&
-               offsetof(af_host_options, wait_timeout_ns) == 88, "host options layout");
-_Static_assert(sizeof(af_attachment) == 56 && offsetof(af_attachment, context) == 40, "attachment layout");
 #endif
+af_static_assert_(sizeof(af_host_options) == 120 && af_alignof_(af_host_options) == 8 &&
+                  offsetof(af_host_options, idle_timeout_ns) == 24 &&
+                  offsetof(af_host_options, wait_timeout_ns) == 88, host_options_layout, "host options layout");
+af_static_assert_(sizeof(af_attachment) == 56 && offsetof(af_attachment, context) == 40, attachment_layout, "attachment layout");
 #endif

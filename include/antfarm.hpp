@@ -72,14 +72,31 @@ class error : public std::runtime_error {
         case AF_SYSTEM_ERROR: return "Ant Farm system error";
         case AF_BUSY: return "Ant Farm busy: output owns a handle, or the target is active";
         case AF_RUNTIME_ERROR: return "Ant Farm runtime error";
+        case 8u: return "Ant Farm actor initializer failed";         /* AF_ACTOR_INITIALIZER_FAILED */
+        case 9u: return "Ant Farm private root park is retiring";    /* AF_PRIVATE_RETIRING */
+        case 10u: return "Ant Farm private root park is empty";      /* AF_PRIVATE_EMPTY */
+        case 112u: return "Ant Farm host wait timed out";            /* AF_HOST_TIMED_OUT */
+        case 113u: return "Ant Farm host worker failed";             /* AF_HOST_WORKER_FAILED */
         default: return "Ant Farm status";
         }
     }
+    static const char *detail_or_message(af_status s, const char *detail) noexcept {
+        return (detail && detail[0]) ? detail : message(s);
+    }
 public:
     af_status status;
-    explicit error(af_status s) : std::runtime_error(message(s)), status(s) {}
+    int32_t os_error;
+    explicit error(af_status s) : std::runtime_error(message(s)), status(s), os_error(0) {}
+    error(af_status s, const char *detail, int32_t os_err = 0)
+        : std::runtime_error(detail_or_message(s, detail)), status(s), os_error(os_err) {}
+    /* Capture the calling thread's C diagnostic; call only immediately after a
+       failing af_* C export (not after wrapper-originated statuses). */
+    static error from_last(af_status s) {
+        return error(s, af_last_error_message(), af_last_os_error());
+    }
 };
 inline void check(af_status status) { if (status != AF_OK) throw error(status); }
+inline void check_c(af_status status) { if (status != AF_OK) throw error::from_last(status); }
 #endif
 
 class producer;
@@ -166,19 +183,41 @@ public:
         out.owned_.assign(f.value_, p);
         return AF_OK;
     }
+    // Defined only with exceptions; calling make without them is a link error.
+    // Keep the class identical across build modes; use create in either mode.
+    static consumer make(const farm &f);
     consumer(const consumer &) = delete;
     consumer &operator=(const consumer &) = delete;
     consumer(consumer &&) noexcept = default;
     consumer &operator=(consumer &&) noexcept = default;
     af_view *get() const noexcept { return owned_.get(); }
     bool poll() noexcept { return af_consume_next(get()) != 0; }
+    uint64_t claimed_runs() const noexcept { return af_view_claimed_runs(get()); }
 };
 #if ANTFARM_CPP_EXCEPTIONS
 inline farm farm::make(const af_options *options) {
-    farm out; check(create(out, options)); return out;
+    af_farm *p = nullptr;
+    check_c(af_create(options, &p));
+    auto control = new (std::nothrow) detail::farm_control(p);
+    if (!control) { af_destroy(p); throw error(AF_ALLOCATION_FAILED); }
+    farm out; out.value_ = detail::farm_ref(control); return out;
 }
 inline producer producer::make(const farm &f, af_tier tier) {
-    producer out; check(create(out, f, tier)); return out;
+    af_token *p = nullptr;
+    check_c(af_register_producer(f.get(), tier, &p));
+    producer out; out.owned_.assign(f.value_, p); return out;
+}
+inline consumer consumer::make(const farm &f) {
+    if (!f.get()) throw error(AF_INVALID, "empty Ant Farm handle");
+    af_view *p = nullptr;
+    check_c(af_view_create(&p));
+    const af_status s = af_subscribe(p, f.get());
+    if (s != AF_OK) {
+        auto err = error::from_last(s);
+        af_view_destroy(p);
+        throw err;
+    }
+    consumer out; out.owned_.assign(f.value_, p); return out;
 }
 #endif
 } // namespace antfarm

@@ -32,9 +32,10 @@ struct af_api_core
     typeof(&af_last_error_message) last_error_message;
     typeof(&af_last_os_error) last_os_error;
     typeof(&af_set_fatal_handler) set_fatal_handler;
+    typeof(&af_view_claimed_runs) view_claimed_runs;
 }
 private static immutable af_api_core coreSection = af_api_core(
-    af_api_core.sizeof, &af_abi_version, &af_build_info_get, &af_cost_for_chunk, &af_root_cost_hint, &af_options_default, &af_create, &af_destroy, &af_used_large_pages, &af_can_fit, &af_register_producer, &af_unregister_producer, &af_write, &af_write_bodies, &af_write_fixed, &af_view_create, &af_subscribe, &af_consume_next, &af_unsubscribe, &af_view_destroy, &af_last_error_message, &af_last_os_error, &af_set_fatal_handler);
+    af_api_core.sizeof, &af_abi_version, &af_build_info_get, &af_cost_for_chunk, &af_root_cost_hint, &af_options_default, &af_create, &af_destroy, &af_used_large_pages, &af_can_fit, &af_register_producer, &af_unregister_producer, &af_write, &af_write_bodies, &af_write_fixed, &af_view_create, &af_subscribe, &af_consume_next, &af_unsubscribe, &af_view_destroy, &af_last_error_message, &af_last_os_error, &af_set_fatal_handler, &af_view_claimed_runs);
 
 struct af_api_actors
 {

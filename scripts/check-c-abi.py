@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("cabi_build", ROOT / "scripts/build-c-abi.py")
@@ -76,6 +77,35 @@ def audit_symbols(library, headers, build, core=False):
         if forbidden:
             raise RuntimeError("core archive requires D runtime: " + ", ".join(sorted(forbidden)))
     print(f"Archive audit passed: {library.name}, {len(exports)} header exports", flush=True)
+
+
+def audit_shared_core(shared_lib, build):
+    """Verify the shared core exports only the declared core af_* symbols and runs via ctypes."""
+    expected = set(build_api.core_exports())
+    if os.name == "nt":
+        output = build_api.msvc(["dumpbin", "/exports", shared_lib], shared_lib.parent,
+                                capture_output=True, text=True).stdout
+        exported = set()
+        in_table = False
+        for line in output.splitlines():
+            if "ordinal hint RVA" in line:
+                in_table = True
+                continue
+            if in_table:
+                if line.strip() == "Summary":
+                    break
+                parts = line.split()
+                if len(parts) >= 4 and parts[0].isdigit():
+                    exported.add(parts[3])
+    else:
+        output = subprocess.check_output(["nm", "-D", "--defined-only", str(shared_lib)], text=True)
+        exported = {line.split()[-1] for line in output.splitlines()
+                    if len(line.split()) >= 3 and line.split()[-2] in ("T", "D", "R", "B")}
+    if exported != expected:
+        raise RuntimeError(f"shared core export mismatch: missing={expected - exported}, "
+                           f"extra={exported - expected}")
+    print(f"Shared core audit passed: {shared_lib.name}, {len(exported)} exact exports", flush=True)
+    execute(sys.executable, "-B", str(ROOT / "tests/cabi/shared_core.py"), str(shared_lib))
 
 
 # Header <-> D declaration audit. audit_symbols proves the names match; this
@@ -648,6 +678,8 @@ def main():
         execute(native("examples/c_wave.c", build, [lib]))
         execute(native("examples/c_private.c", build, [lib]))
         execute(native("tests/cabi/api.c", build, [lib]))
+        shared_lib = build_api.build_core_shared(args.compiler, build, core_archive=lib)
+        audit_shared_core(shared_lib, build)
         audit = build / "audit"
         audit_lib = build_api.build_core(args.compiler, audit, audit=True)
         execute(native("tests/cabi/core.c", audit, [audit_lib], defines=("AF_TEST_AUDIT",)))

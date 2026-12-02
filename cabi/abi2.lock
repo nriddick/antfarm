@@ -153,6 +153,7 @@ PROTO af_status af_subscribe(af_view *, af_farm *)
 PROTO void af_unregister_producer(af_farm *farm, af_token *token)
 PROTO void af_unsubscribe(af_view *)
 PROTO uint32_t af_used_large_pages(const af_farm *farm)
+PROTO uint64_t af_view_claimed_runs(const af_view *)
 PROTO af_status af_view_create(af_view **out)
 PROTO void af_view_destroy(af_view *)
 PROTO af_status af_wait_root(af_root_completion *)
@@ -356,7 +357,7 @@ LAYOUT F af_api_actors actor_wave_progress 408 8
 LAYOUT F af_api_actors actor_wave_length 416 8
 LAYOUT F af_api_actors actor_wave_ready 424 8
 LAYOUT F af_api_actors actor_wave_destroy 432 8
-LAYOUT S af_api_core 184 8
+LAYOUT S af_api_core 192 8
 LAYOUT F af_api_core size 0 8
 LAYOUT F af_api_core abi_version 8 8
 LAYOUT F af_api_core build_info_get 16 8
@@ -380,6 +381,7 @@ LAYOUT F af_api_core view_destroy 152 8
 LAYOUT F af_api_core last_error_message 160 8
 LAYOUT F af_api_core last_os_error 168 8
 LAYOUT F af_api_core set_fatal_handler 176 8
+LAYOUT F af_api_core view_claimed_runs 184 8
 LAYOUT S af_api_forkjoin 144 8
 LAYOUT F af_api_forkjoin size 0 8
 LAYOUT F af_api_forkjoin processors 8 8

@@ -1,6 +1,7 @@
 #include "check.h"
 #include "antfarm_actors.h"
 #include "antfarm.hpp"
+#include <cstring>
 #include <type_traits>
 #include <thread>
 #include <memory>
@@ -96,14 +97,19 @@ int main() {
     CHECK(!f.get() && !p.get() && !moved.get() && !v.get() && !cursor.get());
     CHECK(replacement.write_fixed(count, nullptr, 0, 3) == 3);
     while (calls != 3) other.poll();
+    CHECK(other.claimed_runs() >= 1);
     af_options bad = {};
     CHECK(antfarm::farm::create(f, &bad) == AF_INVALID && !f.get());
 #if ANTFARM_CPP_EXCEPTIONS
     try { auto invalid = antfarm::farm::make(&bad); (void)invalid; CHECK(false); }
-    catch (const antfarm::error &e) { CHECK(e.status == AF_INVALID); }
+    catch (const antfarm::error &e) { CHECK(e.status == AF_INVALID && std::strstr(e.what(), "size") != nullptr); }
+    // Wrapper-originated failure must not report the stale C diagnostic from above.
+    try { antfarm::farm empty; auto invalid_c = antfarm::consumer::make(empty); (void)invalid_c; CHECK(false); }
+    catch (const antfarm::error &e) { CHECK(e.status == AF_INVALID && std::strstr(e.what(), "size") == nullptr); }
     auto good = antfarm::farm::make();
     auto producer = antfarm::producer::make(good);
-    CHECK(good.get() && producer.get());
+    auto consumer = antfarm::consumer::make(good);
+    CHECK(good.get() && producer.get() && consumer.get());
 #endif
     antfarm::farm shared;
     antfarm::producer sender;

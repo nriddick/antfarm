@@ -1,10 +1,13 @@
 // Fault-injected C boundary: each partial acquisition must be unwound exactly once.
 #include "check.h"
 #include "antfarm.hpp"
+#include <cstring>
 #include <initializer_list>
 static bool fail_control, live_farm;
 static unsigned destroyed, views, tokens, subscriptions;
 static af_status view_result = AF_OK, subscribe_result = AF_OK, producer_result = AF_OK;
+static const char *last_msg = "";
+static int32_t last_os = 0;
 void *operator new(size_t bytes, const std::nothrow_t &) noexcept {
     if (fail_control) { fail_control = false; return nullptr; }
     return ::operator new(bytes);
@@ -41,6 +44,8 @@ extern "C" af_status af_subscribe(af_view *v, af_farm *p) {
 }
 extern "C" void af_unsubscribe(af_view *v) { CHECK(v == &native_view && views == 1 && live_farm); }
 extern "C" void af_view_destroy(af_view *v) { CHECK(v == &native_view && views == 1); --views; }
+extern "C" const char *af_last_error_message(void) { return last_msg; }
+extern "C" int32_t af_last_os_error(void) { return last_os; }
 int main() {
     antfarm::farm f;
     fail_control = true;
@@ -70,6 +75,32 @@ int main() {
     CHECK(live_farm && !tokens);
     c = antfarm::consumer();
     CHECK(!live_farm && !views && destroyed == 2);
+#if ANTFARM_CPP_EXCEPTIONS
+    // Control-block allocation failure is wrapper-originated and must not leak stale C TLS text.
+    last_msg = "stale C diagnostic";
+    last_os = 99;
+    fail_control = true;
+    try { auto f2 = antfarm::farm::make(); (void)f2; CHECK(false); }
+    catch (const antfarm::error &e) {
+        CHECK(e.status == AF_ALLOCATION_FAILED && e.os_error == 0);
+        CHECK(std::strstr(e.what(), "stale") == nullptr);
+    }
+    CHECK(!live_farm && destroyed == 3);
+    // C-originated failure in consumer::make carries the C diagnostic and os_error, and destroys the view.
+    auto f3 = antfarm::farm::make();
+    subscribe_result = AF_FULL;
+    last_msg = "stub subscribe full";
+    last_os = 17;
+    try { auto c2 = antfarm::consumer::make(f3); (void)c2; CHECK(false); }
+    catch (const antfarm::error &e) {
+        CHECK(e.status == AF_FULL && e.os_error == 17);
+        CHECK(std::strcmp(e.what(), "stub subscribe full") == 0);
+    }
+    CHECK(!views);
+    subscribe_result = AF_OK;
+    last_msg = "";
+    last_os = 0;
+#endif
     puts("C++ retry and allocation rollback checks passed");
     return 0;
 }

@@ -26,6 +26,7 @@ static af_view *subscribe(af_farm *f) {
 }
 static void release_view(af_view *v) { af_unsubscribe(v); af_view_destroy(v); }
 static void check_options(void) {
+    CHECK(af_last_error_message()[0] == 0 && af_last_os_error() == 0);
     af_options o; af_options_default(&o);
     CHECK(af_abi_version() == AF_ABI_VERSION && o.struct_size == sizeof o);
     af_farm *f = (af_farm *)(uintptr_t)1;
@@ -61,6 +62,7 @@ static void serial(void) {
     CHECK(af_register_producer(f, AF_BULK, &other) == AF_FULL);
     CHECK(af_register_producer(f, 2, &other) == AF_INVALID);
     af_view *v = subscribe(f); CHECK(af_subscribe(v, f) == AF_INVALID);
+    CHECK(af_view_claimed_runs(NULL) == 0 && af_view_claimed_runs(v) == 0);
     CHECK(af_can_fit(f, add, 1, AF_SMALL)); CHECK(!af_can_fit(f, add, SIZE_MAX, AF_SMALL));
     CHECK(!af_can_fit(f, NULL, 0, AF_SMALL) && !af_can_fit(f, add, 0, 2));
     uint64_t data[] = {2, 3, 5};
@@ -68,7 +70,7 @@ static void serial(void) {
     af_completion_hook hook = {&hooks, completed};
     CHECK(af_write(f, entries, 3, t, 7, &hook) == 3);
     while (hooks < 1) af_consume_next(v);
-    CHECK(calls == 3 && total == 14);
+    CHECK(calls == 3 && total == 14 && af_view_claimed_runs(v) >= 1);
     af_body bodies[] = {{data, 3}, {data, 1}, {NULL, 0}};
     CHECK(af_write_bodies(f, add, bodies, 3, t, 7, &hook) == 3);
     while (hooks < 2) af_consume_next(v);

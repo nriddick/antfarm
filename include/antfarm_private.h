@@ -4,9 +4,6 @@
 #include "antfarm_actors.h"
 #ifdef __cplusplus
 extern "C" {
-#define AF_PRIVATE_ASSERT(c, m) static_assert(c, m)
-#else
-#define AF_PRIVATE_ASSERT(c, m) _Static_assert(c, m)
 #endif
 
 typedef struct af_private_roots af_private_roots;
@@ -189,14 +186,13 @@ void af_private_cancel_peers(af_private_context *); /* child context only */
 #ifdef __cplusplus
 }
 #endif
-AF_PRIVATE_ASSERT(sizeof(af_private_root_handle) == 16, "private handle layout");
-AF_PRIVATE_ASSERT(sizeof(af_private_root_outcome) == 32, "root outcome layout");
-AF_PRIVATE_ASSERT(sizeof(af_private_wave_outcome) == 40, "wave outcome layout");
-AF_PRIVATE_ASSERT(sizeof(af_private_root_options) == 96 && offsetof(af_private_root_options, step) == 56
+af_static_assert_(sizeof(af_private_root_handle) == 16, private_handle_layout, "private handle layout");
+af_static_assert_(sizeof(af_private_root_outcome) == 32, private_root_outcome_layout, "root outcome layout");
+af_static_assert_(sizeof(af_private_wave_outcome) == 40, private_wave_outcome_layout, "wave outcome layout");
+af_static_assert_(sizeof(af_private_root_options) == 96 && offsetof(af_private_root_options, step) == 56
                   && offsetof(af_private_root_options, slab_byte_limit) == 80
-                  && offsetof(af_private_root_options, storage) == 88, "root options layout");
-AF_PRIVATE_ASSERT(sizeof(af_private_child_options) == 96 && offsetof(af_private_child_options, storage) == 80
-                  && offsetof(af_private_child_options, reserved) == 88, "child options layout");
-AF_PRIVATE_ASSERT(sizeof(af_private_results) == 24 && sizeof(af_private_pump_count) == 16, "private spans layout");
-#undef AF_PRIVATE_ASSERT
+                  && offsetof(af_private_root_options, storage) == 88, private_root_options_layout, "root options layout");
+af_static_assert_(sizeof(af_private_child_options) == 96 && offsetof(af_private_child_options, storage) == 80
+                  && offsetof(af_private_child_options, reserved) == 88, private_child_options_layout, "child options layout");
+af_static_assert_(sizeof(af_private_results) == 24 && sizeof(af_private_pump_count) == 16, private_spans_layout, "private spans layout");
 #endif

@@ -10,9 +10,9 @@ typedef struct af_group_host af_group_host;
    Accepted by its own size and version: sizeof (af_group_options) with
    abi_version AF_ABI_VERSION and an ABI 2 host inside, or the ABI 1 image
    (112 bytes: an 88-byte host, then group_mode, group_index, farm_per_group,
-   reserved) with abi_version 1 and an ABI 1 host inside. The host's own
-   group_mode, group_index and farm_per_group are ignored here: the group
-   fields select the groups. ABI 2 fields: caller_processor pins the caller to
+   reserved) with abi_version 1 and an ABI 1 host inside. Leave the embedded
+   host's own group_mode, group_index and farm_per_group at zero (AF_INVALID
+   otherwise): the outer group fields select the groups. ABI 2 fields: caller_processor pins the caller to
    one processor and keeps it out of the worker set ({0xFFFF, 0xFFFF}, the
    default: placement follows host.caller_placement; llc is ignored, reserved
    is zero); worker_tokens (1) plans one small-tier token per worker for
@@ -70,10 +70,7 @@ af_status af_group_stop_workers(af_group_host *);
 af_status af_group_close(af_group_host *);
 #ifdef __cplusplus
 }
-static_assert(sizeof(af_group_options) == 168 && offsetof(af_group_options, group_mode) == 128 &&
-              offsetof(af_group_options, caller_processor) == 144, "group options layout");
-#else
-_Static_assert(sizeof(af_group_options) == 168 && offsetof(af_group_options, group_mode) == 128 &&
-               offsetof(af_group_options, caller_processor) == 144, "group options layout");
 #endif
+af_static_assert_(sizeof(af_group_options) == 168 && offsetof(af_group_options, group_mode) == 128 &&
+                  offsetof(af_group_options, caller_processor) == 144, group_options_layout, "group options layout");
 #endif

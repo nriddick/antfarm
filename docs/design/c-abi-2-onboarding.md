@@ -37,18 +37,42 @@ link with:
 python3 scripts/build-c-abi.py --compiler ldc2 --runtime
 ```
 
-Core-only programs link with the C toolchain. Runtime programs compile
-their C with the C compiler and link with the D compiler's driver, which
-supplies druntime:
+For `dlopen` / `LoadLibrary` consumers (Python `ctypes`, Go `cgo`, FFI bridges)
+that only need the runtime-free core, pass `--shared` instead of `--runtime`:
+
+```text
+python3 scripts/build-c-abi.py --compiler ldc2 --shared
+```
+
+This writes `shared/antfarm_core.dll` (+ import library `shared/antfarm_core.lib`)
+on Windows or `shared/libantfarm_core.so` on Linux, exporting only the `af_*`
+core symbols with no D runtime (`antfarm_runtime` remains static-only). See
+[tests/cabi/shared_core.py](../../tests/cabi/shared_core.py) for a working
+Python `ctypes` example.
+
+Core-only programs link with the native C/C++ toolchain. Runtime programs can
+link either through the D compiler driver or directly with your native linker
+(`cc`/`link.exe`, CMake, Cargo, Meson) using the D runtime archives. Running
+`build-c-abi.py` writes `antfarm-link.txt`, `antfarm-core.pc` (and
+`antfarm.pc` with `--runtime`), and `antfarm-config.cmake` (`antfarm::core` /
+`antfarm::runtime`) into the output directory with the exact paths for your
+toolchain:
 
 ```text
 cc -std=c11 -Iinclude -c host.c -o host.o
 ldc2 host.o .build/c-abi-ldc2-posix/libantfarm_runtime.a .build/c-abi-ldc2-posix/libantfarm_core.a -L-lpthread -L-lrt -L-latomic -of=host
 ```
 
-On Windows, `cl /std:c11 /MT /c /Iinclude`, then `ldc2` with
-`antfarm_runtime.lib`, `antfarm_core.lib`, `kernel32.lib` and
-`advapi32.lib`. The first thing a program does is check what it linked:
+On Windows, the headers compile under both default MSVC C mode and `/std:c11`,
+and the archives carry no embedded CRT directives, so `/MD` and `/MT` C/C++
+objects both link cleanly. Either link with plain `link.exe` against
+`antfarm_runtime.lib`, `antfarm_core.lib`, `phobos2-ldc.lib`,
+`druntime-ldc.lib`, `legacy_stdio_definitions.lib`, `kernel32.lib`, and
+`advapi32.lib` (see `antfarm-link.txt` for exact paths;
+`legacy_stdio_definitions.lib` is needed under MSVC UCRT for `fprintf`/`snprintf`
+references in `antfarm_core.lib`), or link with `ldc2` (add `-mscrtlib=msvcrt`
+when compiling C/C++ with `/MD`). The first thing a program does is check what
+it linked:
 
 ```c
 af_build_info info = { sizeof info, AF_ABI_VERSION };
@@ -67,6 +91,9 @@ things are new in ABI 2, and both are optional:
   publication would use; `af_cost_for_chunk` and `af_root_cost_hint` give
   the numbers if you would rather pass them yourself.
 - `af_used_large_pages(farm)` says whether the ring got huge pages.
+- `af_view_claimed_runs(view)` returns the view's monotonic count of claimed
+  runs, letting a consumer distinguish real work progress from empty-segment
+  advances.
 
 ## 4. A host with workers
 
@@ -254,6 +281,21 @@ Callbacks of every kind must not throw, `longjmp`, block on a worker, or
 keep their borrowed arguments. (Thread rules for the proposed Fiber C API are
 in [fiber-c-abi.md](fiber-c-abi.md#4-which-thread-may-call-what).)
 
+### Test harnesses and one-shot runtime init
+
+`af_druntime_init` is process-wide and one-shot: after `af_druntime_shutdown`,
+druntime cannot be restarted in the same process. In multi-test harnesses
+(`GoogleTest`, `Catch2`, `cargo test`) that run tests on varying threads:
+
+- Prefer `antfarm_core` with your own native threads whenever you only need
+  Farms, public actors, waves, or private roots — it has neither the one-shot
+  init limit nor the control-thread rule.
+- When testing `antfarm_runtime`, call `af_druntime_init` once per process
+  (for example in a global test environment or `std::call_once` / `Once`
+  guard) and route `af_host_*`, `af_group_*`, and `af_dispatcher_*` control
+  calls through that one control thread (shutting down at process exit, or
+  skipping teardown until exit).
+
 ## 9. When something fails
 
 - A status other than `AF_OK` comes with a message from
@@ -308,3 +350,5 @@ rest on purpose.
 - A resident that keeps a module's callback, actor handler, or context in
   its own tables past module unload.
 - Collecting garbage from inside a Farm callback or attachment hook.
+- Calling `af_druntime_init` / `af_druntime_shutdown` per test case instead of
+  once per process on a dedicated control thread.

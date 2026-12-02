@@ -102,10 +102,7 @@ af_status af_forkjoin_reduce(af_dispatcher *, size_t begin, size_t end, size_t g
                             const void *seed, af_reduce_leaf, af_reduce_join, void *context, void *out);
 #ifdef __cplusplus
 }
-static_assert(sizeof(af_node) == 56 && alignof(af_node) == 8, "node layout");
-static_assert(sizeof(af_dispatcher_options) == 72, "dispatcher options layout");
-#else
-_Static_assert(sizeof(af_node) == 56 && _Alignof(af_node) == 8, "node layout");
-_Static_assert(sizeof(af_dispatcher_options) == 72, "dispatcher options layout");
 #endif
+af_static_assert_(sizeof(af_node) == 56 && af_alignof_(af_node) == 8, node_layout, "node layout");
+af_static_assert_(sizeof(af_dispatcher_options) == 72, dispatcher_options_layout, "dispatcher options layout");
 #endif

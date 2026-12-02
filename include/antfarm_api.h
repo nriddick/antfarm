@@ -39,6 +39,7 @@ typedef struct af_api_core {
     const char * (*last_error_message)(void);
     int32_t (*last_os_error)(void);
     void (*set_fatal_handler)(af_fatal_handler, void *context);
+    uint64_t (*view_claimed_runs)(const af_view *);
 } af_api_core;
 typedef struct af_api_actors {
     size_t size;

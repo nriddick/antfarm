@@ -58,7 +58,9 @@ public:
 #if ANTFARM_CPP_EXCEPTIONS
 inline private_roots private_roots::make(const farm &f, const af_private_root_options &options,
                                          const af_actor_allocator *allocator) {
-    private_roots out; check(create(out, f, options, allocator)); return out;
+    af_private_roots *p = nullptr;
+    check_c(af_private_roots_create(f.get(), &options, allocator, &p));
+    private_roots out; out.owned_.assign(f.value_, p); return out;
 }
 #endif
 } // namespace antfarm

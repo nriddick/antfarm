@@ -109,9 +109,12 @@ exclusive: concurrent mutation/destruction of one wrapper is invalid.
 Publication and polling simply call the C exports without reference-count work.
 Destructors release handles; join work before teardown.
 
-When exceptions are enabled, `farm::make(options)` and
-`producer::make(farm, tier)` are optional throwing conveniences. Their
-`antfarm::error` contains the status and a status-specific message.
+When exceptions are enabled, `farm::make(options)`,
+`producer::make(farm, tier)`, and `consumer::make(farm)` are optional
+throwing conveniences. Their `antfarm::error` carries `status`, `os_error`,
+and the C thread diagnostic (via `error::from_last` / `check_c`) when the
+failure came from a C export, or a status-specific message when the failure
+originated in the C++ wrapper (never reading a stale C TLS diagnostic).
 The declarations remain present in exception-disabled builds to keep class
 definitions identical across translation units; calling them in those builds
 is a link error. Use the status factories there.
@@ -138,13 +141,27 @@ ldc2 .build/c_host.o .build/c-abi-ldc2-posix/libantfarm_runtime.a .build/c-abi-l
 .build/c-host
 ```
 
-On Windows, compile the C file with `cl /std:c11 /MT /c /Iinclude`; link its
-object with `ldc2`, `antfarm_runtime.lib`, `antfarm_core.lib`, `kernel32.lib`
-and `advapi32.lib`. The host example uses two workers and prints
+On Windows, compile the C or C++ file with MSVC (`cl /Iinclude /c`, with
+either `/MT` or `/MD`; default C mode and `/std:c11` both work). Link with
+plain `link.exe` against `antfarm_runtime.lib`, `antfarm_core.lib`, LDC's
+`phobos2-ldc.lib` and `druntime-ldc.lib` (or DMD's `phobos64.lib`),
+`legacy_stdio_definitions.lib`, `kernel32.lib`, and `advapi32.lib` — or link
+with `ldc2` (passing `-mscrtlib=msvcrt` when your C/C++ objects use `/MD`).
+`legacy_stdio_definitions.lib` supplies `fprintf`/`snprintf` for MSVC UCRT
+programs whose own translation units do not emit them. `build-c-abi.py`
+emits exact native link lines, `antfarm-core.pc` / `antfarm.pc`, and
+`antfarm-config.cmake` (`antfarm::core`, `antfarm::runtime`) directly into
+the build directory. The host example uses two workers and prints
 `parallel sum = 523776`. All C examples are built by the ABI check runner.
-Static distributions are supported in ABI 1; a DLL/shared-object loader
-interface is not shipped. Link one core instance into the program.
-Independently embedding core copies in multiple plugins is not supported.
+Static distributions are the primary packaging. For `dlopen` / `LoadLibrary`
+consumers (Python `ctypes`, Go `cgo`, other FFI runtimes),
+`python3 scripts/build-c-abi.py --shared` also builds a runtime-free shared
+core (`shared/antfarm_core.dll` + import lib on Windows,
+`shared/libantfarm_core.so` on Linux) exporting only the `af_*` core symbols
+with no D runtime dependency (`antfarm_runtime` stays static-only). Keep the
+one-core-instance rule: link or load one core instance per process, and never
+embed separate core copies in multiple plugins (plugins take the `af_api` table
+instead).
 
 ## Representation and publication
 

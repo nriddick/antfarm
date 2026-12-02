@@ -6,11 +6,20 @@
 
 #ifdef __cplusplus
 extern "C" {
-#define AF_STATIC_ASSERT(c, m) static_assert(c, m)
-#define AF_ALIGNOF(t) alignof(t)
+#define af_static_assert_(c, id, m) static_assert(c, m)
+#define af_alignof_(t) alignof(t)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define af_static_assert_(c, id, m) _Static_assert(c, m)
+#define af_alignof_(t) _Alignof(t)
 #else
-#define AF_STATIC_ASSERT(c, m) _Static_assert(c, m)
-#define AF_ALIGNOF(t) _Alignof(t)
+#define af_static_assert_(c, id, m) typedef char af_static_assert_##id[(c) ? 1 : -1]
+#if defined(_MSC_VER)
+#define af_alignof_(t) __alignof(t)
+#elif defined(__GNUC__) || defined(__clang__)
+#define af_alignof_(t) __alignof__(t)
+#else
+#define af_alignof_(t) offsetof(struct { char c; t x; }, x)
+#endif
 #endif
 
 #define AF_ABI_VERSION 2u
@@ -74,16 +83,16 @@ typedef struct af_options {
     uint32_t huge_pages, reserved;
 } af_options;
 
-AF_STATIC_ASSERT(sizeof(void *) == 8, "Ant Farm C ABI requires 64-bit pointers");
-AF_STATIC_ASSERT(sizeof(af_completion_hook) == 16, "completion hook size");
-AF_STATIC_ASSERT(offsetof(af_completion_hook, context) == 0, "hook context offset");
-AF_STATIC_ASSERT(offsetof(af_completion_hook, call) == 8, "hook callback offset");
-AF_STATIC_ASSERT(sizeof(af_entry) == 24 && offsetof(af_entry, body_words) == 16, "entry layout");
-AF_STATIC_ASSERT(sizeof(af_body) == 16 && offsetof(af_body, count) == 8, "body layout");
-AF_STATIC_ASSERT(sizeof(af_options) == 56 && offsetof(af_options, small_quota_words) == 40, "options layout");
+af_static_assert_(sizeof(void *) == 8, ptr_size, "Ant Farm C ABI requires 64-bit pointers");
+af_static_assert_(sizeof(af_completion_hook) == 16, hook_size, "completion hook size");
+af_static_assert_(offsetof(af_completion_hook, context) == 0, hook_context_offset, "hook context offset");
+af_static_assert_(offsetof(af_completion_hook, call) == 8, hook_call_offset, "hook callback offset");
+af_static_assert_(sizeof(af_entry) == 24 && offsetof(af_entry, body_words) == 16, entry_layout, "entry layout");
+af_static_assert_(sizeof(af_body) == 16 && offsetof(af_body, count) == 8, body_layout, "body layout");
+af_static_assert_(sizeof(af_options) == 56 && offsetof(af_options, small_quota_words) == 40, options_layout, "options layout");
 
-AF_STATIC_ASSERT(AF_ALIGNOF(af_options) == 8 && AF_ALIGNOF(af_entry) == 8 &&
-                 AF_ALIGNOF(af_body) == 8 && AF_ALIGNOF(af_completion_hook) == 8, "natural ABI alignment");
+af_static_assert_(af_alignof_(af_options) == 8 && af_alignof_(af_entry) == 8 &&
+                  af_alignof_(af_body) == 8 && af_alignof_(af_completion_hook) == 8, core_align, "natural ABI alignment");
 
 /* Returns AF_ABI_VERSION of the linked library. A program built against an
    older header sees a larger value and keeps working: the surface is a superset. */
@@ -94,11 +103,11 @@ uint32_t af_abi_version(void);
 enum { AF_FEATURE_RUNTIME = 1u, AF_FEATURE_IO_URING = 2u, AF_FEATURE_MIMALLOC = 4u, AF_FEATURE_TSAN = 8u };
 typedef struct af_build_info {
     uint32_t struct_size, abi_version;   /* in: the caller's layout */
-    const char *library_version;         /* borrowed, static, NUL-terminated: "2.2.1-dev" */
+    const char *library_version;         /* borrowed, static, NUL-terminated: "2.2.2-dev" */
     const char *compiler;                /* borrowed, static: D vendor and front-end version */
     uint32_t features, reserved;
 } af_build_info;
-AF_STATIC_ASSERT(sizeof(af_build_info) == 32 && offsetof(af_build_info, features) == 24, "build info layout");
+af_static_assert_(sizeof(af_build_info) == 32 && offsetof(af_build_info, features) == 24, build_info_layout, "build info layout");
 /* Fills the three outputs. AF_INVALID for a null, wrong-size or wrong-version
    input. Any thread; never free the strings. */
 af_status af_build_info_get(af_build_info *);
@@ -168,6 +177,11 @@ typedef void (*af_fatal_handler)(const char *, size_t, void *);
    AF_RUNTIME_ERROR). */
 void af_set_fatal_handler(af_fatal_handler, void *context);
 
+/* Monotonic count of runs claimed by this view (0 for NULL or before any
+   claim). Useful to detect real work progress across af_consume_next calls
+   when empty-segment advances also return 0. */
+uint64_t af_view_claimed_runs(const af_view *);
+
 /* Handles are exclusive owning capabilities, not copyable values. A token
    can move to another thread only through a synchronized, quiescent handoff.
    Use-after-release, forged pointers and concurrent handle destruction are
@@ -176,6 +190,4 @@ void af_set_fatal_handler(af_fatal_handler, void *context);
 #ifdef __cplusplus
 }
 #endif
-#undef AF_ALIGNOF
-#undef AF_STATIC_ASSERT
 #endif

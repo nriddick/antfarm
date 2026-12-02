@@ -3,12 +3,7 @@
 #define ANTFARM_ACTORS_H
 #include "antfarm.h"
 #ifdef __cplusplus
-#define AF_ACTOR_STATIC_ASSERT(c, m) static_assert(c, m)
-#define AF_ACTOR_ALIGNOF(t) alignof(t)
 extern "C" {
-#else
-#define AF_ACTOR_STATIC_ASSERT(c, m) _Static_assert(c, m)
-#define AF_ACTOR_ALIGNOF(t) _Alignof(t)
 #endif
 typedef struct af_actor_runtime af_actor_runtime;
 typedef struct af_actor_kind af_actor_kind;
@@ -242,19 +237,17 @@ void af_actor_wave_destroy(af_actor_wave *);
 #ifdef __cplusplus
 }
 #endif
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_owner) == 16 && AF_ACTOR_ALIGNOF(af_actor_owner) == 8, "actor owner layout");
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_handle) == 16 && AF_ACTOR_ALIGNOF(af_actor_handle) == 8, "actor handle layout");
-AF_ACTOR_STATIC_ASSERT(offsetof(af_actor_owner, _generation) == 8 && offsetof(af_actor_handle, _generation) == 8, "identity offsets");
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_message) == 32 && AF_ACTOR_ALIGNOF(af_actor_message) == 8 &&
-                 offsetof(af_actor_message, _opaque) == 0, "inbox storage layout");
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_kind_options) == 56 && offsetof(af_actor_kind_options, handler) == 8 &&
-                 offsetof(af_actor_kind_options, destroy) == 40 && offsetof(af_actor_kind_options, reserved) == 48, "kind layout");
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_handle_span) == 24 && sizeof(af_actor_owner_span) == 24 &&
-                 sizeof(af_actor_owner_output_span) == 24 && sizeof(af_actor_state_span) == 24 &&
-                 sizeof(af_actor_result_span) == 24, "span layout");
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_batch_result) == 16 && offsetof(af_actor_batch_result, status) == 8, "batch result layout");
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_wave_handle) == 16 && AF_ACTOR_ALIGNOF(af_actor_wave_handle) == 8, "wave identity layout");
-AF_ACTOR_STATIC_ASSERT(sizeof(af_actor_allocator) == 24, "actor allocator layout");
-#undef AF_ACTOR_STATIC_ASSERT
-#undef AF_ACTOR_ALIGNOF
+af_static_assert_(sizeof(af_actor_owner) == 16 && af_alignof_(af_actor_owner) == 8, actor_owner_layout, "actor owner layout");
+af_static_assert_(sizeof(af_actor_handle) == 16 && af_alignof_(af_actor_handle) == 8, actor_handle_layout, "actor handle layout");
+af_static_assert_(offsetof(af_actor_owner, _generation) == 8 && offsetof(af_actor_handle, _generation) == 8, actor_identity_offsets, "identity offsets");
+af_static_assert_(sizeof(af_actor_message) == 32 && af_alignof_(af_actor_message) == 8 &&
+                  offsetof(af_actor_message, _opaque) == 0, actor_message_layout, "inbox storage layout");
+af_static_assert_(sizeof(af_actor_kind_options) == 56 && offsetof(af_actor_kind_options, handler) == 8 &&
+                  offsetof(af_actor_kind_options, destroy) == 40 && offsetof(af_actor_kind_options, reserved) == 48, actor_kind_layout, "kind layout");
+af_static_assert_(sizeof(af_actor_handle_span) == 24 && sizeof(af_actor_owner_span) == 24 &&
+                  sizeof(af_actor_owner_output_span) == 24 && sizeof(af_actor_state_span) == 24 &&
+                  sizeof(af_actor_result_span) == 24, actor_span_layout, "span layout");
+af_static_assert_(sizeof(af_actor_batch_result) == 16 && offsetof(af_actor_batch_result, status) == 8, actor_batch_result_layout, "batch result layout");
+af_static_assert_(sizeof(af_actor_wave_handle) == 16 && af_alignof_(af_actor_wave_handle) == 8, actor_wave_handle_layout, "wave identity layout");
+af_static_assert_(sizeof(af_actor_allocator) == 24, actor_allocator_layout, "actor allocator layout");
 #endif

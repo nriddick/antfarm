@@ -10,7 +10,7 @@ enum uint AF_ABI_VERSION = 2, AF_ABI_VERSION_MIN = 1;
 enum uint AF_COST_AUTO = uint.max;
 enum uint AF_FEATURE_RUNTIME = 1, AF_FEATURE_IO_URING = 2, AF_FEATURE_MIMALLOC = 4, AF_FEATURE_TSAN = 8;
 /// What af_build_info reports; the CHANGELOG's development series.
-enum string AF_LIBRARY_VERSION = "2.2.1-dev";
+enum string AF_LIBRARY_VERSION = "2.2.2-dev";
 enum uint AF_OK = 0, AF_INVALID = 1, AF_FULL = 2, AF_RETRY = 3,
     AF_ALLOCATION_FAILED = 4, AF_SYSTEM_ERROR = 5, AF_BUSY = 6, AF_RUNTIME_ERROR = 7;
 /// ABI 2 accepts every option layout from ABI 1 on; the structure's own
@@ -77,7 +77,7 @@ static assert(af_body.sizeof == 16 && af_body.count.offsetof == 8);
 static assert(TableCompletionHook.sizeof == 16 && TableCompletionHook.context.offsetof == 0 &&
     TableCompletionHook.call.offsetof == 8);
 
-private char[512] diagnostic;
+private char[512] diagnostic = 0;
 private int osDiagnostic;
 // Shared by the runtime wrapper, which must not keep a second diagnostic copy.
 uint setError(uint status, const(char)[] message = null, int osError = 0) nothrow @nogc @system
@@ -338,4 +338,8 @@ uint af_root_cost_hint(size_t count, ulong consumers, uint smallThreshold)
 uint af_used_large_pages(const(af_farm)* f)
 {
     return f !is null && f.impl !is null && f.impl.usedLargePages;
+}
+ulong af_view_claimed_runs(const(af_view)* v)
+{
+    return v !is null ? v.value.claimedRuns : 0;
 }

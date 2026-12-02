@@ -13,6 +13,7 @@ int main(void) {
     CHECK(!api->runtime && !api->forkjoin && !api->groups && !api->fibers && !api->uv);
     for (unsigned i = 0; i < 6; ++i) CHECK(api->reserved_sections[i] == NULL);
     CHECK(api->core->abi_version == af_abi_version && api->core->abi_version() == AF_ABI_VERSION);
+    CHECK(api->core->view_claimed_runs == af_view_claimed_runs && api->core->view_claimed_runs(NULL) == 0);
     CHECK(api->actors->actor_runtime_create == af_actor_runtime_create);
     CHECK(api->private_roots->private_clock_frequency == af_private_clock_frequency);
     af_options o; api->core->options_default(&o); CHECK(o.struct_size == sizeof o);
