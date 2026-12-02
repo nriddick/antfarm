@@ -1,0 +1,36 @@
+cff-version: 1.2.0
+message: "If you use Ant Farm in your work, please cite it using the metadata below."
+type: software
+title: "Ant Farm"
+authors:
+  - family-names: Riddick
+    given-names: Nathan
+repository-code: "https://github.com/nriddick/antfarm"
+license: MIT
+abstract: >-
+  Ant Farm is a fixed-memory M:N job distributor based on an original
+  combination of techniques on a ring buffer, and a concurrency framework
+  grown around it, implemented in D with a C ABI and C++11 ownership
+  adapters. It provides lock-free work-table transport, cache-grouped worker
+  hosting, public actors and private actor hierarchies, recursive fork-join
+  concurrency derived from the citor C++ library, a concurrent dispatch layer
+  for druntime Fibers, and event-loop I/O built on libuv.
+keywords:
+  - dlang
+  - concurrency
+  - lock-free
+  - thread-pool
+  - work-stealing
+  - fork-join
+  - actors
+  - fibers
+  - c-abi
+references:
+  - type: software
+    title: "citor"
+    authors:
+      - family-names: Shutov
+        given-names: Vitalii
+    repository-code: "https://github.com/Lallapallooza/citor"
+    license: MIT
+    scope: "Design derivation for the forkjoin work-stealing subpackage."
