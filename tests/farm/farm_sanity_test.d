@@ -341,6 +341,70 @@ void testSubscriptionCap()
     printf("testSubscriptionCap OK\n"); fflush(stdout);
 }
 
+private shared ulong gPrefSum;
+private extern (C) void prefAddCb(const(ulong)* body, size_t) nothrow @nogc @system
+{
+    atomicOp!"+="(gPrefSum, body[0]);
+}
+
+void testSubscribePreferredId()
+{
+    auto f = AntFarm.create(2, 8, 4, 0, 0, 2, 1024);
+    scope (exit) f.destroy();
+
+    ConsumerView v0, v1;
+    check(v0.subscribe(f) >= 0, "first subscribe allocates IDc");
+    check(v1.subscribe(f) >= 0, "second subscribe allocates IDc");
+    immutable savedId = v1.IDc;
+    immutable reqsAfterInitial = atomicLoad!(MemoryOrder.raw)(f.Reqs_c);
+    check(savedId != v0.IDc && reqsAfterInitial == 2, "distinct initial IDs from Reqs_c");
+
+    // Re-subscribing with a prior ID preserves IDc without advancing Reqs_c,
+    // including across subscribeOnce and normal consumption.
+    v1.unsubscribe();
+    check(v1.IDc == 0 && !v1.hasRef, "unsubscribe clears IDc");
+    check(v1.subscribe(f, savedId) >= 0, "resubscribe with preferredId");
+    check(v1.IDc == savedId, "preferredId preserved");
+    check(atomicLoad!(MemoryOrder.raw)(f.Reqs_c) == reqsAfterInitial,
+        "preferredId does not advance Reqs_c");
+
+    // Consume work after re-subscribing with preferredId.
+    auto tok = f.registerProducer(Tier.small);
+    scope (exit) f.unregisterProducer(tok);
+    atomicStore(gPrefSum, 0UL);
+    ulong[1] bodyWord = [7];
+    PayloadEntry[4] entries;
+    foreach (ref e; entries) e = PayloadEntry(&prefAddCb, bodyWord[]);
+    check(f.write(entries[], tok) == 4, "write 4 payloads");
+    while (v0.consumeNext() || v1.consumeNext()) {}
+    check(atomicLoad(gPrefSum) == 28, "payloads consumed after preferredId resubscribe");
+
+    // subscribeOnce with preferredId also preserves IDc and honors SUBSCRIBE_FULL.
+    v1.unsubscribe();
+    check(v1.subscribeOnce(f, savedId) >= 0 && v1.IDc == savedId,
+        "subscribeOnce preserves preferredId");
+    check(atomicLoad!(MemoryOrder.raw)(f.Reqs_c) == reqsAfterInitial,
+        "subscribeOnce with preferredId does not advance Reqs_c");
+
+    // Fill remaining capacity to verify preferredId still respects MAX_CONSUMERS_LIMIT.
+    auto filler = cast(ConsumerView*) malloc((MAX_CONSUMERS_LIMIT - 2) * ConsumerView.sizeof);
+    scope (exit) free(filler);
+    foreach (i; 0 .. MAX_CONSUMERS_LIMIT - 2)
+    {
+        filler[i] = ConsumerView.init;
+        check(filler[i].subscribe(f) >= 0, "fill cap");
+    }
+    ConsumerView overflow;
+    check(overflow.subscribeOnce(f, savedId) == SUBSCRIBE_FULL,
+        "preferredId respects MAX_CONSUMERS_LIMIT");
+    check(!overflow.hasRef && overflow.F is null, "FULL leaves view detached");
+    foreach (i; 0 .. MAX_CONSUMERS_LIMIT - 2) filler[i].unsubscribe();
+    v1.unsubscribe();
+    v0.unsubscribe();
+    checkQuiescentLive(f, "quiescent after preferredId test");
+    printf("testSubscribePreferredId OK\n"); fflush(stdout);
+}
+
 // Fast, deterministic API and lifetime checks. The default run also retains
 // concurrent, table-format, completion-ordering, and actor coverage.
 void runFarmSanity()
@@ -354,4 +418,5 @@ void runFarmSanity()
     testLiveMembership();
     testSingleThreaded();
     testSubscriptionCap();
+    testSubscribePreferredId();
 }

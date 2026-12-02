@@ -1576,13 +1576,19 @@ struct AntFarm
     /// Returns SUBSCRIBE_FULL if oversubscribed.
     long add_consumer() nothrow @nogc @system
     {
+        if (!reserve_consumer()) return SUBSCRIBE_FULL;
+        return cast(long) atomicFetchAdd!(MemoryOrder.raw)(Reqs_c, 1);
+    }
+
+    private bool reserve_consumer() nothrow @nogc @system
+    {
         immutable prev = atomicFetchAdd!(MemoryOrder.raw)(Cf, 1);
         if (prev >= MAX_CONSUMERS_LIMIT)
         {
             atomicFetchSub!(MemoryOrder.raw)(Cf, 1);
-            return SUBSCRIBE_FULL;
+            return false;
         }
-        return cast(long) atomicFetchAdd!(MemoryOrder.raw)(Reqs_c, 1);
+        return true;
     }
 
     /// Internal: unsubscribe half used by ConsumerView.unsubscribe and failed
@@ -2277,10 +2283,15 @@ struct ConsumerView
     /// SUBSCRIBE_INVALID (null Farm, or this view is already subscribed).
     /// The transient outcome that `subscribeOnce` reports as SUBSCRIBE_RETRY
     /// (spec 6b) is retried here immediately.
-    long subscribe(AntFarm* f) nothrow @nogc @system
+    ///
+    /// `preferredId` preserves shard continuity when re-subscribing to the
+    /// same Farm: pass a prior `view.IDc` (never a shared constant across
+    /// multiple workers) to keep its shard hint without advancing `Reqs_c`.
+    /// The default (`ulong.max`) allocates a fresh ID from `Reqs_c`.
+    long subscribe(AntFarm* f, ulong preferredId = ulong.max) nothrow @nogc @system
     {
         long result;
-        do result = subscribeOnce(f);
+        do result = subscribeOnce(f, preferredId);
         while (result == SUBSCRIBE_RETRY);
         return result;
     }
@@ -2290,11 +2301,22 @@ struct ConsumerView
     /// every candidate for this attempt's bounded rounds; every pin was
     /// unwound and the registration undone, call again), or
     /// SUBSCRIBE_INVALID. `subscribe` is this with the retry folded in.
-    long subscribeOnce(AntFarm* f) nothrow @nogc @system
+    /// `preferredId`: see `subscribe`.
+    long subscribeOnce(AntFarm* f, ulong preferredId = ulong.max) nothrow @nogc @system
     {
         if (f is null || hasRef) return SUBSCRIBE_INVALID;
-        immutable idc = f.add_consumer();
-        if (idc < 0) return idc;
+        ulong idc;
+        if (preferredId == ulong.max)
+        {
+            immutable r = f.add_consumer();
+            if (r < 0) return r;
+            idc = cast(ulong) r;
+        }
+        else
+        {
+            if (!f.reserve_consumer()) return SUBSCRIBE_FULL;
+            idc = preferredId;
+        }
         version (AntfarmWriteAuditHooks)
             if (writeAuditHook !is null)
                 writeAuditHook(f, WriteAuditPhase.subscriberCounted, 0, 0);
@@ -2419,7 +2441,7 @@ struct ConsumerView
                 continue;
             }
             F = f;
-            IDc = cast(ulong) idc;
+            IDc = idc;
             immutable lti = cast(uint)(IDc % sq);
             incLeaf(seg, lti);
             // Spec 6b: the reference now protects the epoch; drop every Sub.
