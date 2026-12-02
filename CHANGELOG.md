@@ -215,6 +215,15 @@ functional check on one LLC group.
   is every accepted group with `home` first. `GroupHost` now passes
   `farmPerGroup` to its plan, so its summary no longer calls one Farm per
   group cross-group.
+- threadpool: `callerCounted` on `FarmHostOptions` and `GroupHostOptions`
+  (opt-in, AF-011). With the automatic worker count and a caller placed in
+  the home group (`confine`, or a `pin` that takes no CPU out of the set),
+  the home group starts one worker fewer, never fewer than one: the caller
+  is one of the group's threads and the CPU the automatic count leaves
+  unstaffed stays free. A masked `pin` already takes that CPU and is
+  unchanged, as are `unchanged` and an explicit `callerProcessor`. Two
+  groups of eight: six home workers and seven in the other group, the
+  count a masked `pin` gives. Not in the C ABI.
 - threadpool: opt-in cross-group stealing, `allowCrossGroupSteal` on
   `GroupHostOptions` and `FarmHostOptions` (needs `farmPerGroup`). A worker
   whose own Farm is empty subscribes to another group's Farm whose write
@@ -255,6 +264,33 @@ functional check on one LLC group.
   (8 consumers, one-word uniform bodies) from about 2,300 to about
   1,650 Mpps. `inFarmCallback` stays public, as threadpool and fork-join
   now call it.
+- antfarm: `ConsumerView.subscribe` and `subscribeOnce` take an optional
+  `preferredId`. A view that resubscribes to the same Farm passes the `IDc`
+  it read before `unsubscribe` (which clears it) and keeps its shard hint
+  without advancing `Reqs_c`; it still counts against the view cap
+  (`SUBSCRIBE_FULL`). `IDc` is only a targeting hint that moves as the view
+  walks, so two views with the same value stay correct, only less spread.
+  Nothing in the library passes one yet.
+- C ABI: `af_view_claimed_runs` (`consumer::claimed_runs()` in C++) reads
+  `ConsumerView.claimedRuns`; the module table's core section grows to 192
+  bytes and `abi2.lock` records it. `scripts/build-c-abi.py --shared` builds
+  a runtime-free shared core (`libantfarm_core.so`, `antfarm_core.dll`)
+  that exports exactly the core headers' functions; `check-c-abi` audits
+  the exports and drives it through Python ctypes. Every build writes
+  `antfarm-core.pc`, `antfarm.pc` (with `--runtime`),
+  `antfarm-config.cmake` and `antfarm-link.txt`. The headers' layout
+  assertions fall back to a typedef before C11. The C++ wrapper's `error`
+  carries the C diagnostic and OS error, and `consumer::make` subscribes in
+  one call. `af_group_options.host` must leave `group_mode`, `group_index`
+  and `farm_per_group` at zero (`AF_INVALID`; they were ignored, and only
+  ABI 2 hosts carry them). `af_build_info` reports `2.2.2-dev`. On the
+  5900XT: the export audit failed under DMD, whose `-lib` builds define
+  each function weak; the audit accepts weak definitions now. pkg-config,
+  the summary's `cc` and D-driver lines and CMake (`CMAKE_PREFIX_PATH` or
+  `antfarm_DIR`) each linked and ran `c_core.c` and `c_host.c` under LDC
+  and DMD; every public header compiles under C11, C17 and C++11 to C++20
+  with `-pedantic` and no warnings. Under C99 the one warning is
+  `antfarm_forkjoin.h`'s second `af_node` typedef, which predates this.
 - tests: the large suites are split by subject (`tests/private`,
   `tests/actors`, `tests/farm`, `tests/ant_fibers`, `tests/ant_uv`) and the
   threadpool and topology unittests moved to `tests/threadpool`. An audit

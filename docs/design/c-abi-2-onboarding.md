@@ -92,8 +92,9 @@ things are new in ABI 2, and both are optional:
   the numbers if you would rather pass them yourself.
 - `af_used_large_pages(farm)` says whether the ring got huge pages.
 - `af_view_claimed_runs(view)` returns the view's monotonic count of claimed
-  runs, letting a consumer distinguish real work progress from empty-segment
-  advances.
+  runs. `af_consume_next` is also nonzero for a table it only steps past, so
+  comparing the count before and after tells a call that ran work from one
+  that only advanced.
 
 ## 4. A host with workers
 

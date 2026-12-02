@@ -177,9 +177,12 @@ typedef void (*af_fatal_handler)(const char *, size_t, void *);
    AF_RUNTIME_ERROR). */
 void af_set_fatal_handler(af_fatal_handler, void *context);
 
-/* Monotonic count of runs claimed by this view (0 for NULL or before any
-   claim). Useful to detect real work progress across af_consume_next calls
-   when empty-segment advances also return 0. */
+/* Runs of payloads this view has claimed, and so executed, since it was
+   created: one per chunk claim (0 for NULL). af_consume_next also returns
+   nonzero for a table it only steps past (complete, or claimed by other
+   views), so compare this count before and after to tell a call that ran
+   work from one that only advanced. Never reset by af_unsubscribe. Read it on
+   the thread that consumes through the view: the view's owner writes it. */
 uint64_t af_view_claimed_runs(const af_view *);
 
 /* Handles are exclusive owning capabilities, not copyable values. A token
