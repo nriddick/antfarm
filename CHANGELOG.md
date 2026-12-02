@@ -270,7 +270,11 @@ functional check on one LLC group.
   without advancing `Reqs_c`; it still counts against the view cap
   (`SUBSCRIBE_FULL`). `IDc` is only a targeting hint that moves as the view
   walks, so two views with the same value stay correct, only less spread.
-  Nothing in the library passes one yet.
+  Nothing in the library passes one yet. Measured level against `7ff8b86`
+  on the 5900XT: the perf gate's 51 actor_churn cells (default path at 0
+  and 6 consumers, host path at 6) within ±1.9%; payload peak -1.6%;
+  `dual` 311.5 against 313.9 Mpps over 12 interleaved rounds, each side
+  spanning about 240 to 380.
 - C ABI: `af_view_claimed_runs` (`consumer::claimed_runs()` in C++) reads
   `ConsumerView.claimedRuns`; the module table's core section grows to 192
   bytes and `abi2.lock` records it. `scripts/build-c-abi.py --shared` builds
